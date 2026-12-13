@@ -1442,11 +1442,17 @@ body.resizing .exp-vresizer { background: var(--accent-dim); }
 
 /* ── v0.7.11-web25: rolagem automática, “Sobre” e autosave ─────────── */
 
-/* botão “ir para o fim” (aparece quando o usuário rola para cima) */
+/* botão “ir para o fim” (aparece quando o usuário rola para cima)
+   v0.7.13 (sem bump): `position: sticky`, NÃO absolute — absoluto dentro do
+   próprio scroller era posicionado em relação ao conteúdo rolável e sumia da
+   tela justamente quando o usuário lia as mensagens antigas. */
 .jump-btn {
-  position: absolute;
-  right: 18px;
+  position: sticky;
   bottom: 14px;
+  display: block;
+  margin-left: auto;
+  margin-right: 18px;
+  margin-top: 6px;
   width: 34px;
   height: 34px;
   border-radius: 50%;
@@ -1459,6 +1465,7 @@ body.resizing .exp-vresizer { background: var(--accent-dim); }
   z-index: 8;
 }
 .jump-btn:hover { border-color: var(--accent); color: var(--accent); }
+.jump-btn[hidden] { display: none !important; }
 .thread { position: relative; }
 
 /* ── ficha do UFVAI (aba “Sobre”) ──────────────────────────────────── */
@@ -2531,7 +2538,10 @@ pre.code[data-lang]::before {
    v0.7.11-web41 — performance e organização de sessões
    ═══════════════════════════════════════════════════════════════════════ */
 .msg { contain: layout paint style; }
-.answer { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+/* v0.7.13 (sem bump): `content-visibility: auto` + `contain-intrinsic-size`
+   foram REMOVIDOS de .answer — respostas fora da tela usavam altura estimada
+   (120px), o que tornava `scrollHeight` instável e a rolagem automática falhava
+   "às vezes", sobretudo ao colar no fim durante o streaming. */
 
 .session-group {
   padding: 10px 12px 4px;
@@ -2550,3 +2560,108 @@ pre.code[data-lang]::before {
 }
 .session-item:hover .s-pin,
 .session-item.pinned .s-pin { opacity: .9; }
+
+
+/* ═══════════════════════════════════════════════════════════════════════
+   v0.7.13 (sem bump) — compositor no celular, compartilhamento e política
+   de modelo. Fica no fim do arquivo para vencer as regras anteriores do
+   compositor (o tema web34 só muda a pele, não o layout).
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* Celular: ÁREA DE ESCREVER em cima, ÍCONES embaixo (alvos de 42px).
+   Hoje o textarea e os 5 botões são irmãos em linha; sem wrapper de ícones,
+   a grade com áreas é o caminho que não exige mudar o HTML. */
+@media (max-width: 900px) {
+  .composer-inner {
+    display: grid;
+    grid-template-columns: 42px 42px 42px 1fr 42px;
+    grid-template-areas:
+      "txt txt txt txt txt"
+      "voice fav attach send stop";
+    align-items: center;
+    column-gap: 6px;
+    row-gap: 6px;
+    padding: 8px;
+  }
+  .composer-inner #input {
+    grid-area: txt;
+    width: 100%;
+    font-size: 16px !important;   /* anti-zoom do iOS — manter */
+    max-height: 140px;
+  }
+  .composer-inner #voice-live-btn { grid-area: voice; }
+  .composer-inner #fav-btn { grid-area: fav; }
+  .composer-inner #attach-btn { grid-area: attach; }
+  .composer-inner #send-btn { grid-area: send; justify-self: end; }
+  .composer-inner #stop-btn { grid-area: stop; }
+  .composer-inner #file-input { display: none !important; }
+  .composer-inner .send,
+  .composer-inner .stop,
+  .composer-inner #voice-live-btn,
+  .composer-inner #fav-btn,
+  .composer-inner #attach-btn {
+    width: 42px; height: 42px; min-width: 42px; min-height: 42px;
+  }
+  .fav-menu { bottom: calc(100% + 6px); }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  .composer-inner #input { max-height: 56px; }
+}
+
+/* ── política de modelo (Ajustes → Modelo) ───────────────────────────── */
+.mp-status { color: var(--ink-dim); font-size: 12.5px; margin: 2px 0 8px; }
+.mp-chain { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.mp-item {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 7px 10px; background: var(--panel-2);
+}
+.mp-item .mp-pos { font-weight: 700; color: var(--accent); min-width: 18px; text-align: center; }
+.mp-item .mp-name { flex: 1; min-width: 140px; font-size: 13px; }
+.mp-item .mp-name small { display: block; color: var(--ink-dim); font-size: 11px; }
+.mp-item.is-effective { border-color: var(--accent); }
+.mp-add-row { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+.mp-add-row select { flex: 1; min-width: 180px; }
+
+/* ── compartilhar / receber (modais) ─────────────────────────────────── */
+.share-card { max-width: 720px; width: calc(100vw - 32px); }
+.share-body { padding: 4px 18px 14px; overflow-y: auto; max-height: 72vh; }
+.share-body h3 { margin: 14px 0 6px; font-size: 13px; }
+.share-note { color: var(--ink-dim); font-size: 12.5px; margin: 0 0 8px; }
+.share-conv { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.share-search {
+  width: 100%; box-sizing: border-box; margin: 0 0 6px; padding: 7px 10px;
+  background: var(--panel-2); color: var(--ink);
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+}
+.share-list {
+  display: flex; flex-direction: column; gap: 4px; max-height: 220px;
+  overflow-y: auto; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); padding: 6px; background: var(--panel-2);
+}
+.share-row {
+  display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px;
+  padding: 4px 6px; border-radius: 6px; cursor: pointer;
+}
+.share-row:hover { background: var(--panel); }
+.share-row .share-meta { color: var(--ink-dim); font-size: 11px; display: block; }
+.share-label { display: block; margin: 12px 0 4px; font-size: 12.5px; color: var(--ink-dim); }
+.share-body textarea {
+  width: 100%; box-sizing: border-box; padding: 7px 10px; resize: vertical;
+  background: var(--panel-2); color: var(--ink);
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+}
+.share-vis { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.share-vis label, .share-public label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+.share-public {
+  border: 1px solid var(--amber, #d4b56a); border-radius: var(--radius-sm);
+  padding: 10px 12px; margin-top: 10px; font-size: 12.5px; background: var(--panel-2);
+}
+.share-public p { margin: 0 0 8px; }
+.share-result { margin-top: 12px; font-size: 12.5px; display: flex; flex-direction: column; gap: 6px; }
+.share-link-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.share-link-row code { word-break: break-all; flex: 1; min-width: 200px; font-size: 11.5px; }
+.share-warn {
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 8px 10px; color: var(--ink-dim); font-size: 12px; margin-top: 10px;
+}

@@ -122,7 +122,14 @@
       expandTools: false,
       autosaveEnabled: true,
       ctrlEnter: false,   // v0.7.11-web40: Enter envia (padrão); Ctrl+Enter = nova linha
+      // v0.7.13 (sem bump): "expandir tudo" passa a ser PERSISTENTE — o
+      // botão/atalho liga e desliga, e o estado sobrevive ao recarregar.
+      allExpanded: false,
     },
+    // v0.7.13 (sem bump): política de modelos (Ajustes → Modelo)
+    modelPolicy: { data: null, draft: null, loading: false, error: '', query: '' },
+    // v0.7.13 (sem bump): modal de compartilhamento / recebimento
+    share: null,
   };
 
   /* ── preferências persistentes ────────────────────────────────────── */
@@ -823,7 +830,8 @@
     card.appendChild(actions);
     box.appendChild(card);
     box.hidden = false;
-    scrollToEnd(false);
+    // v0.7.13 (sem bump): o cartão muda a altura da área — se colado, segue
+    scheduleScrollToEnd(false);
   }
 
   function clearPermission(id) {
@@ -989,7 +997,8 @@
 
     box.appendChild(card);
     box.hidden = false;
-    scrollToEnd(false);
+    // v0.7.13 (sem bump): o cartão muda a altura da área — se colado, segue
+    scheduleScrollToEnd(false);
   }
 
   function clearForm(id) {
@@ -1864,7 +1873,8 @@
     if (status) card.appendChild(el('span', 'ec-detail', `HTTP ${status}`));
     box.appendChild(card);
     box.hidden = false;
-    scrollToEnd(false);
+    // v0.7.13 (sem bump): o cartão muda a altura da área — se colado, segue
+    scheduleScrollToEnd(false);
   }
 
   function clearErrorNotices() {
@@ -2668,14 +2678,25 @@
       if (slot.reasoningBlock) slot.reasoningBlock.open = open;
       Object.values(slot.tools || {}).forEach((block) => { block.open = open; });
     });
+    state.allExpanded = !!open;
+    // v0.7.13 (sem bump): o estado é PERSISTENTE (sobrevive ao recarregar)
+    state.prefs.allExpanded = !!open;
+    savePrefs();
+    syncExpandAllButton();
+    // v0.7.13 (sem bump): abrir/fechar muda a altura — se colado, acompanha
+    scheduleScrollToEnd(false);
+  }
+
+  /** v0.7.13 (sem bump): reflete `state.allExpanded` no botão do topo. */
+  function syncExpandAllButton() {
     const btn = $('#expand-all-btn');
-    if (btn) {
-      btn.classList.toggle('on', open);
-      const label = btn.querySelector('.lb-text');
-      if (label) label.textContent = open ? t('tool.collapseAll') : t('tool.expandAll');
-      btn.title = open ? t('tool.collapseAll') : t('tool.expandAll');
-    }
-    state.allExpanded = open;
+    if (!btn) return;
+    const aberto = !!state.allExpanded;
+    const texto = aberto ? t('tool.collapseAll') : t('tool.expandAll');
+    btn.classList.toggle('on', aberto);
+    const label = btn.querySelector('.lb-text');
+    if (label) label.textContent = texto;
+    btn.title = texto;
   }
 
   function renderMessage(message) {
@@ -2762,6 +2783,9 @@
     // o fim se o usuário está lendo uma mensagem antiga.
     const coladoNoFim = !thread || state.autoScroll;
     const posicaoAntes = thread ? thread.scrollTop : 0;
+    // v0.7.13 (sem bump): o `innerHTML=''` abaixo dispara `scroll` — marca a
+    // janela como programática para não ser lida como gesto do usuário.
+    if (coladoNoFim) markProgrammaticScroll();
     box.innerHTML = '';
     $('#empty-state').hidden = state.messages.length > 0;
     state.messages.forEach((message) => {
@@ -2786,16 +2810,81 @@
    * perto do fim — as mensagens novas "apareciam fora da tela". Agora ela
    * acompanha sempre; se o usuário rolar para cima, a rolagem automática é
    * pausada e aparece o botão "ir para o fim".
+   *
+   * v0.7.13 (sem bump): a rolagem "às vezes não funcionava". Causas reais:
+   *   1. `scrollTop = scrollHeight` depende de a altura já estar correta —
+   *      com `content-visibility: auto` (altura estimada) o fim "fugia";
+   *   2. a rolagem PROGRAMÁTICA disparava `scroll` e era lida como gesto do
+   *      usuário (pausava o acompanhamento);
+   *   3. o 1º `touchmove` do celular usava `lastTouchY` não inicializado
+   *      (delta enorme → pausava a rolagem automática sem o usuário pedir);
+   *   4. vários pontos de inserção (streaming, sincronização, KaTeX/Mermaid,
+   *      imagens) não rolavam.
+   * Agora: guarda de rolagem programática, fim calculado por
+   * `scrollHeight - clientHeight`, dupla conferência em 2 quadros e uma
+   * função central (`scheduleScrollToEnd`) usada por TODA inserção.
    */
+  const STICK_THRESHOLD = 120;         // px do fim em que a conversa "cola"
+  const PROGRAMMATIC_GUARD_MS = 260;   // janela em que o `scroll` é NOSSO
+
+  let programmaticScrollUntil = 0;
+  let scrollScheduled = false;
+  let scrollForcePending = false;
+
+  /** Marca a janela em que os eventos `scroll` são provocados por nós. */
+  function markProgrammaticScroll() {
+    programmaticScrollUntil = Date.now() + PROGRAMMATIC_GUARD_MS;
+  }
+
+  function isProgrammaticScroll() {
+    return Date.now() < programmaticScrollUntil;
+  }
+
   function scrollToEnd(force) {
     const thread = $('#thread');
     if (!thread) return;
     if (!force && !state.autoScroll) { showJump(true); return; }
-    // v0.7.11-web25: sem animação — a rolagem automática acontece a cada
-    // fragmento de texto e a animação a deixava sempre "a caminho".
-    thread.scrollTop = thread.scrollHeight;
+    markProgrammaticScroll();
+    // v0.7.13 (sem bump): sem animação (a rolagem acontece a cada fragmento
+    // de texto) e com o MAIOR scrollTop possível — não depende de altura
+    // estimada nem de o conteúdo já ter sido layoutado por completo.
+    thread.scrollTop = Math.max(0, thread.scrollHeight - thread.clientHeight);
+    lastScrollTop = thread.scrollTop;
+    lastScrollHeight = thread.scrollHeight;
     state.newSinceScroll = 0;
     showJump(false);
+  }
+
+  /**
+   * v0.7.13 (sem bump): agenda a rolagem para depois do layout e confere de
+   * novo 2 quadros depois (KaTeX/Mermaid, imagens e blocos que abrem mudam
+   * a altura depois do render). É o ÚNICO caminho usado pelas inserções.
+   */
+  function scheduleScrollToEnd(force) {
+    if (!force && !state.autoScroll) return;
+    scrollForcePending = scrollForcePending || !!force;
+    if (scrollScheduled) return;
+    scrollScheduled = true;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        const forcar = scrollForcePending;
+        scrollScheduled = false;
+        scrollForcePending = false;
+        scrollToEnd(forcar);
+      });
+    });
+  }
+
+  /**
+   * v0.7.13 (sem bump): conta só o conteúdo REALMENTE novo (mensagem nova,
+   * slot de streaming novo, bloco de ferramenta novo) — nunca os nós
+   * reinseridos por `renderMessages()`. Zera ao voltar ao fim.
+   */
+  function noteNewContent(n) {
+    const qtd = Math.max(1, Number(n) || 1);
+    if (state.autoScroll) { state.newSinceScroll = 0; return; }
+    state.newSinceScroll = (state.newSinceScroll || 0) + qtd;
+    showJump(true);
   }
 
   function showJump(visible) {
@@ -2917,15 +3006,25 @@
     // deve continuar acompanhando.
     const subiu = thread.scrollTop < lastScrollTop - 4;
     const conteudoMudou = Math.abs(thread.scrollHeight - lastScrollHeight) > 40;
+    const programmatico = isProgrammaticScroll();
     lastScrollTop = thread.scrollTop;
     lastScrollHeight = thread.scrollHeight;
+    // v0.7.13 (sem bump): rolagem feita por `scrollToEnd()` NUNCA é gesto do
+    // usuário — sem esta guarda o próprio acompanhamento se autopa USAVA.
+    if (programmatico) {
+      if (dist <= STICK_THRESHOLD) { state.autoScroll = true; state.newSinceScroll = 0; }
+      showJump(!state.autoScroll);
+      return;
+    }
     if (subiu && !conteudoMudou) {
       lastUserScrollUp = Date.now();
       state.autoScroll = false;
       showJump(true);
       return;
     }
-    state.autoScroll = dist < 120;
+    // perto do fim (≤ 120 px) → a conversa volta a colar sozinha
+    state.autoScroll = dist <= STICK_THRESHOLD;
+    if (state.autoScroll) state.newSinceScroll = 0;
     showJump(!state.autoScroll);
   }
 
@@ -2933,6 +3032,56 @@
   let lastScrollHeight = 0;
   let lastUserScrollUp = 0;
   let lastTouchY = 0;
+  let touchTracking = false;   // v0.7.13 (sem bump): há um toque em curso?
+  let scrollObserver = null;   // v0.7.13 (sem bump): ResizeObserver da conversa
+  let lastMsgObserved = null;  // v0.7.13 (sem bump): último `.msg` observado
+
+  /**
+   * v0.7.13 (sem bump): mantém o ResizeObserver olhando o ÚLTIMO `.msg` —
+   * é ele que muda de altura depois do render (KaTeX, Mermaid, imagens,
+   * blocos que abrem). Observar só o `#messages` não pega isso.
+   */
+  function observeLastMessage() {
+    if (!scrollObserver) return;
+    const box = $('#messages');
+    const last = box ? box.lastElementChild : null;
+    if (last === lastMsgObserved) return;
+    if (lastMsgObserved) {
+      try { scrollObserver.unobserve(lastMsgObserved); } catch (e) { /* já saiu */ }
+    }
+    lastMsgObserved = last || null;
+    if (last) {
+      try { scrollObserver.observe(last); } catch (e) { /* sem observer */ }
+    }
+  }
+
+  /** v0.7.13 (sem bump): zera a memória de rolagem (troca de sessão). */
+  function resetScrollMemory() {
+    lastScrollTop = 0;
+    lastScrollHeight = 0;
+    lastUserScrollUp = 0;
+    lastTouchY = 0;
+    touchTracking = false;
+    programmaticScrollUntil = 0;
+    state.autoScroll = true;
+    state.newSinceScroll = 0;
+  }
+
+  /**
+   * v0.7.13 (sem bump): o 1º `touchmove` precisa de uma origem — sem o
+   * `touchstart` o delta era calculado contra um `lastTouchY` velho (ou 0)
+   * e o primeiro arrasto no celular pausava a rolagem automática.
+   */
+  function onTouchStart(event) {
+    const toque = event.touches && event.touches[0];
+    touchTracking = true;
+    lastTouchY = toque ? toque.clientY : 0;
+  }
+
+  function onTouchEnd() {
+    touchTracking = false;
+    lastTouchY = 0;
+  }
 
   /**
    * Intenção de rolagem para CIMA — detectada em ``wheel``/``touchmove``,
@@ -2946,11 +3095,30 @@
     if (event.deltaY !== undefined) {
       delta = event.deltaY;
     } else if (event.touches && event.touches.length) {
+      if (!touchTracking) return;          // v0.7.13: sem touchstart, sem delta
       const y = event.touches[0].clientY;
       delta = lastTouchY - y;
       lastTouchY = y;
+    } else {
+      return;
     }
-    if (delta > 0) return;             // rolando para baixo
+    if (!(delta < 0)) return;              // rolando para baixo (ou parado)
+    // gesto REAL do usuário: a guarda de rolagem programática não vale mais
+    programmaticScrollUntil = 0;
+    lastUserScrollUp = Date.now();
+    state.autoScroll = false;
+    showJump(true);
+  }
+
+  /**
+   * v0.7.13 (sem bump): teclas de rolagem para cima também são gesto real
+   * (PageUp / ArrowUp / Home fora de um campo de texto).
+   */
+  function onScrollKey(event) {
+    if (isDigitando(event.target)) return;
+    const tecla = event.key;
+    if (tecla !== 'PageUp' && tecla !== 'ArrowUp' && tecla !== 'Home') return;
+    programmaticScrollUntil = 0;
     lastUserScrollUp = Date.now();
     state.autoScroll = false;
     showJump(true);
@@ -2981,6 +3149,9 @@
       state.stream[messageID] = slot;
       $('#messages').appendChild(wrap);
       $('#empty-state').hidden = true;
+      // v0.7.13 (sem bump): mensagem nova em streaming → conta e acompanha
+      noteNewContent(1);
+      scheduleScrollToEnd(false);
     }
     return state.stream[messageID];
   }
@@ -3002,7 +3173,8 @@
         }
         slot.meta.textContent = txt;
       }
-      scrollToEnd(false);
+      // v0.7.13 (sem bump): o texto cresceu — acompanha se estiver colado
+      scheduleScrollToEnd(false);
     });
   }
 
@@ -3049,6 +3221,8 @@
       if (slot.wrap.parentNode) slot.wrap.parentNode.removeChild(slot.wrap);
       delete state.stream[mid];
     });
+    // v0.7.13 (sem bump): a remoção muda a altura — se estava colado, segue
+    scheduleScrollToEnd(false);
   }
 
   function handleEvent(ev) {
@@ -3140,9 +3314,15 @@
         if (ev.name === 'question') setTimeout(loadForms, 400);
         block.__body.innerHTML = '';
         block.__body.appendChild(toolContent(ev.name, ev.input, null, null));
+        // v0.7.13 (sem bump): este era o ÚNICO caminho de criação de bloco
+        // que não aplicava "expandir tudo" — o bloco nascia fechado.
+        block.open = shouldExpandBlock('expandTools');
+        if (ev.callID) block.dataset.callID = String(ev.callID);
         slot.tools[ev.callID] = block;
         slot.wrap.appendChild(block);
-        scrollToEnd(false);
+        // v0.7.13 (sem bump): bloco novo → conta e acompanha
+        noteNewContent(1);
+        scheduleScrollToEnd(false);
         break;
       }
       case 'tool.finished': {
@@ -3160,7 +3340,7 @@
           block.__body.innerHTML = '';
           block.__body.appendChild(toolContent(ev.name, input, ev.output, ev.diff));
         }
-        scrollToEnd(false);
+        scheduleScrollToEnd(false);
         break;
       }
       case 'inbox.enqueued':
@@ -3172,7 +3352,8 @@
           wrap.appendChild(el('div', 'bubble', ev.text));
           wrap.style.opacity = '0.65';
           $('#messages').appendChild(wrap);
-          scrollToEnd(false);
+          noteNewContent(1);
+          scheduleScrollToEnd(false);
         }
         break;
       case 'inbox.delivered':
@@ -3182,6 +3363,8 @@
           const residual = document.querySelector('#messages .msg-user.queued');
           if (residual && residual.parentNode) residual.parentNode.removeChild(residual);
         }
+        // v0.7.13 (sem bump): a remoção muda a altura — se colado, acompanha
+        scheduleScrollToEnd(false);
         break;
       case 'retry.scheduled':
         // v0.7.11-web27: servidor sobrecarregado — o retry está em curso
@@ -3565,6 +3748,9 @@
     pruneStream();
     if (estruturaMudou) renderMessages();
     else if (conteudoMudou) { /* os nós já foram corrigidos no lugar */ }
+    // v0.7.13 (sem bump): qualquer alteração de altura (texto, raciocínio,
+    // ferramentas, mensagem nova) precisa ser acompanhada quando colado.
+    if (conteudoMudou || estruturaMudou) scheduleScrollToEnd(false);
     // v0.7.11-web30: a resposta **cresceu** → o modelo está trabalhando.
     // É a 3ª fonte do indicador de atividade (independente do SSE).
     // E o turno volta a estar "aberto": houve output novo.
@@ -3585,7 +3771,11 @@
       renderMessages();
       return;
     }
+    // v0.7.13 (sem bump): preserva o que o usuário abriu/fechou à mão
+    const abertos = captureOpenStates(node);
     node.replaceWith(renderMessage(message));
+    restoreOpenStates(document.querySelector(`#messages .msg[data-mid="${id}"]`), abertos);
+    scheduleScrollToEnd(false);
   }
 
   /**
@@ -3608,15 +3798,65 @@
   function renderStreamTools(slot, tools) {
     if (!slot) return;
     const existentes = slot.wrap.querySelectorAll('details.block.tool');
+    // v0.7.13 (sem bump): guarda o estado aberto pelo usuário (por callID,
+    // ou pela posição quando o motor não devolve o id) antes de recriar.
+    const anteriores = new Map();
+    existentes.forEach((node, i) => {
+      const aberto = node.open;
+      anteriores.set(toolStateKey(node.dataset.callID, i), aberto);
+      anteriores.set(toolStateKey(null, i), aberto);   // mesma posição, sem id
+    });
     existentes.forEach((node) => node.remove());
-    (tools || []).forEach((tool) => {
+    (tools || []).forEach((tool, i) => {
       const block = toolBlock(tool.name, tool.status);
       block.__body.innerHTML = '';
       block.__body.appendChild(toolContent(tool.name, tool.input, tool.output, tool.diff));
       setBlockStatus(block, tool.status === 'error' ? 'error'
         : (tool.status === 'completed' ? 'done' : 'running'));
-      block.open = shouldExpandBlock('expandTools');   // web45: respeita "expandir tudo"
+      const chave = toolStateKey(tool.callID || tool.id || null, i);
+      if (tool.callID || tool.id) block.dataset.callID = String(tool.callID || tool.id);
+      // v0.7.13: "expandir tudo" manda; senão vale o que o usuário deixou
+      block.open = state.allExpanded
+        ? true
+        : (anteriores.has(chave) ? anteriores.get(chave) : shouldExpandBlock('expandTools'));
       slot.wrap.appendChild(block);
+    });
+    // v0.7.13 (sem bump): os blocos mudam a altura — se colado, acompanha
+    scheduleScrollToEnd(false);
+  }
+
+  /** Chave estável (callID quando existe; senão nome + posição). */
+  function toolStateKey(id, index) {
+    return id ? `id:${id}` : `pos:${index}`;
+  }
+
+  /**
+   * v0.7.13 (sem bump): estado aberto/fechado dos blocos de um nó, para
+   * reaplicar depois de recriar a mensagem (o usuário não perde o que abriu).
+   */
+  function captureOpenStates(node) {
+    const mapa = new Map();
+    if (!node) return mapa;
+    const ferramentas = [...node.querySelectorAll('details.block.tool')];
+    node.querySelectorAll('details.block').forEach((block) => {
+      if (block.classList.contains('reasoning')) {
+        mapa.set('reasoning', block.open);
+      } else {
+        mapa.set(`tool#${ferramentas.indexOf(block)}`, block.open);
+      }
+    });
+    return mapa;
+  }
+
+  function restoreOpenStates(node, mapa) {
+    if (!node || !mapa || !mapa.size) return;
+    const ferramentas = [...node.querySelectorAll('details.block.tool')];
+    node.querySelectorAll('details.block').forEach((block) => {
+      const chave = block.classList.contains('reasoning')
+        ? 'reasoning'
+        : `tool#${ferramentas.indexOf(block)}`;
+      // com "expandir tudo" ligado, tudo nasce aberto
+      block.open = state.allExpanded ? true : (mapa.has(chave) ? mapa.get(chave) : block.open);
     });
   }
 
@@ -4580,6 +4820,658 @@
     $('#session-modal').hidden = false;
   }
 
+  /* ── política de modelo padrão + fallback (v0.7.13, sem bump) ──────
+     Sequência visível e editável em Ajustes → Modelo. Contrato:
+       GET  /model-policy → {mode, default, chain, effective, missing,
+                             candidates[], limits{maxChain}}
+       POST /model-policy {mode:"auto"} | {mode:"user", default, chain} */
+
+  function mpCandidate(id) {
+    const data = state.modelPolicy && state.modelPolicy.data;
+    const rows = (data && data.candidates) || [];
+    return rows.find((c) => c.id === id) || null;
+  }
+
+  function mpDraftFrom(data) {
+    return {
+      mode: (data && data.mode) || 'auto',
+      chain: [...(((data && data.chain) || []))],
+    };
+  }
+
+  async function loadModelPolicy(force) {
+    const mp = state.modelPolicy;
+    if (mp.data && !force) return mp.data;
+    if (mp.loading) return null;
+    mp.loading = true;
+    mp.error = '';
+    try {
+      const data = await apiGet('/model-policy');
+      mp.data = data;
+      if (!mp.draft) mp.draft = mpDraftFrom(data);
+      return data;
+    } catch (e) {
+      mp.error = String((e && e.message) || e);
+      return null;
+    } finally {
+      mp.loading = false;
+    }
+  }
+
+  function mpTouch() {
+    const mp = state.modelPolicy;
+    if (mp.draft) mp.draft.mode = 'user';
+  }
+
+  function mpMove(chain, from, to) {
+    const out = [...chain];
+    if (from < 0 || from >= out.length) return out;
+    const [item] = out.splice(from, 1);
+    out.splice(Math.max(0, Math.min(out.length, to)), 0, item);
+    return out;
+  }
+
+  function renderModelPolicySection(box) {
+    if (!box) return;
+    const mp = state.modelPolicy;
+    box.innerHTML = '';
+    if (mp.error) {
+      box.appendChild(el('p', 'mp-status', mp.error));
+      const retry = el('button', 'btn', t('settings.refresh') || 'Recarregar');
+      retry.type = 'button';
+      retry.addEventListener('click', async () => {
+        mp.data = null;
+        mp.draft = null;
+        await loadModelPolicy(true);
+        if (state.settingsOpen && state.settingsTab === 'modelo') renderSettings();
+      });
+      box.appendChild(retry);
+      return;
+    }
+    const data = mp.data;
+    if (!data) {
+      box.appendChild(el('p', 'mp-status', t('mp.loading')));
+      loadModelPolicy().then(() => {
+        if (state.settingsOpen && state.settingsTab === 'modelo') renderSettings();
+      });
+      return;
+    }
+    if (!mp.draft) mp.draft = mpDraftFrom(data);
+    const draft = mp.draft;
+    const maxChain = ((data.limits || {}).maxChain) || 8;
+
+    box.appendChild(el('p', 'mp-status', t('mp.note')));
+    const modeText = (draft.mode === 'user' ? t('mp.user') : t('mp.auto'));
+    box.appendChild(el('p', 'mp-status', `${t('mp.sequence')} · ${modeText}`));
+
+    const chainBox = el('div', 'mp-chain');
+    (draft.chain || []).forEach((id, idx) => {
+      const cand = mpCandidate(id);
+      const missing = ((data.missing || []).includes(id) || (cand && cand.available === false));
+      const item = el('div', 'mp-item' + (id === data.effective ? ' is-effective' : ''));
+      item.dataset.modelId = id;
+      item.appendChild(el('span', 'mp-pos', String(idx + 1)));
+      const nm = el('div', 'mp-name');
+      nm.appendChild(document.createTextNode((cand && cand.name) || id));
+      nm.appendChild(el('small', null, id));
+      item.appendChild(nm);
+      if (idx === 0) item.appendChild(el('span', 'badge free', t('mp.defaultBadge')));
+      if (id === data.effective) item.appendChild(el('span', 'badge free', t('mp.effective')));
+      if (missing) item.appendChild(el('span', 'badge nokey', t('mp.unavailable')));
+      const mkBtn = (label, title, fn) => {
+        const b = el('button', 'mini-btn', label);
+        b.type = 'button';
+        b.title = title;
+        b.setAttribute('aria-label', title);
+        b.addEventListener('click', fn);
+        return b;
+      };
+      if (idx > 0) {
+        item.appendChild(mkBtn('★', t('mp.makeDefault'), () => {
+          draft.chain = mpMove(draft.chain, idx, 0);
+          mpTouch();
+          renderSettings();
+        }));
+        item.appendChild(mkBtn('↑', t('mp.up') || 'Subir', () => {
+          draft.chain = mpMove(draft.chain, idx, idx - 1);
+          mpTouch();
+          renderSettings();
+        }));
+      }
+      if (idx < draft.chain.length - 1) {
+        item.appendChild(mkBtn('↓', t('mp.down') || 'Descer', () => {
+          draft.chain = mpMove(draft.chain, idx, idx + 1);
+          mpTouch();
+          renderSettings();
+        }));
+      }
+      item.appendChild(mkBtn('✕', t('mp.remove') || 'Remover', () => {
+        draft.chain = draft.chain.filter((x) => x !== id);
+        mpTouch();
+        renderSettings();
+      }));
+      chainBox.appendChild(item);
+    });
+    box.appendChild(chainBox);
+
+    const candidates = (data.candidates || []).filter(
+      (c) => c.free && c.available && !(draft.chain || []).includes(c.id),
+    );
+    if (candidates.length && (draft.chain || []).length < maxChain) {
+      const addRow = el('div', 'mp-add-row');
+      addRow.appendChild(el('span', null, t('mp.addModel')));
+      const sel = el('select');
+      sel.id = 'mp-add-select';
+      sel.setAttribute('aria-label', t('mp.addModel'));
+      candidates.forEach((c) => {
+        const opt = el('option', null, `${c.name} · ${c.id}`);
+        opt.value = c.id;
+        sel.appendChild(opt);
+      });
+      const addBtn = el('button', 'btn', t('mp.add'));
+      addBtn.type = 'button';
+      addBtn.addEventListener('click', () => {
+        if (!sel.value) return;
+        draft.chain = [...(draft.chain || []), sel.value];
+        mpTouch();
+        renderSettings();
+      });
+      addRow.appendChild(sel);
+      addRow.appendChild(addBtn);
+      box.appendChild(addRow);
+    }
+
+    const actions = el('div', 'setting-actions');
+    const saveBtn = el('button', 'btn primary', t('mp.save'));
+    saveBtn.type = 'button';
+    saveBtn.addEventListener('click', () => saveModelPolicy(false));
+    const autoBtn = el('button', 'btn', t('mp.resetAuto'));
+    autoBtn.type = 'button';
+    autoBtn.addEventListener('click', async () => {
+      mp.draft = { mode: 'auto', chain: [...(((mp.data || {}).chain) || [])] };
+      await saveModelPolicy(true);
+    });
+    actions.appendChild(saveBtn);
+    actions.appendChild(autoBtn);
+    box.appendChild(actions);
+    box.appendChild(el('p', 'mp-status', t('mp.onlyFree')));
+  }
+
+  async function saveModelPolicy(forceAuto) {
+    const mp = state.modelPolicy;
+    const draft = mp.draft || { mode: 'auto', chain: [] };
+    const maxChain = (((mp.data || {}).limits || {}).maxChain) || 8;
+    if (!forceAuto && draft.mode === 'user' && (draft.chain || []).length > maxChain) {
+      toast(t('mp.maxChain', { n: maxChain }), 'err');
+      return null;
+    }
+    try {
+      const body = (forceAuto || draft.mode !== 'user')
+        ? { mode: 'auto' }
+        : { mode: 'user', default: draft.chain[0], chain: draft.chain };
+      const data = await apiPost('/model-policy', body);
+      mp.data = data;
+      mp.draft = mpDraftFrom(data);
+      toast(t('mp.saved'));
+      if (state.settingsOpen && state.settingsTab === 'modelo') renderSettings();
+      return data;
+    } catch (e) {
+      toast(String((e && e.message) || e), 'err');
+      return null;
+    }
+  }
+
+  /* ── compartilhar / receber via Google Drive (v0.7.13, sem bump) ───
+     Contratos:
+       GET  /share/catalog?sid= → {conversation, outputs[], memories[]}
+       POST /share {sid, conversation, outputs[], memories[],
+                    visibility:"email"|"anyone", emails[], note}
+       GET  /share/list
+       POST /share/revoke {path}
+       POST /share/receive {link} | {upload:{name,data}} */
+
+  function shareStateInit() {
+    if (!state.share || typeof state.share !== 'object' || !state.share.outputs) {
+      state.share = {
+        catalog: null,
+        loading: false,
+        outputs: new Set(),
+        memories: new Set(),
+        conversation: true,
+        visibility: 'email',
+        receiveFile: null,
+      };
+    }
+    return state.share;
+  }
+
+  async function copyTextValue(text) {
+    await navigator.clipboard.writeText(String(text || ''));
+    toast(t('share.copied'));
+  }
+
+  function shareHumanSize(bytes) {
+    try {
+      return humanSize(Number(bytes) || 0);
+    } catch (e) {
+      return `${Number(bytes) || 0} B`;
+    }
+  }
+
+  function openShare() {
+    const sh = shareStateInit();
+    sh.conversation = true;
+    const modal = $('#share-modal');
+    if (!modal) return;
+    const result = $('#share-result');
+    if (result) result.innerHTML = '';
+    showShareWarnings([]);
+    syncShareVisibility();
+    updateShareSendState();
+    modal.hidden = false;
+    loadShareCatalog();
+  }
+
+  async function loadShareCatalog() {
+    const sh = shareStateInit();
+    if (sh.catalog) {
+      renderShareLists();
+      return;
+    }
+    if (sh.loading) return;
+    sh.loading = true;
+    const box = $('#share-out-list');
+    if (box) box.textContent = t('share.loading');
+    try {
+      const q = state.sessionId ? `?sid=${encodeURIComponent(state.sessionId)}` : '';
+      sh.catalog = await apiGet(`/share/catalog${q}`);
+    } catch (e) {
+      sh.catalog = null;
+      toast(`${t('share.failed')}: ${String((e && e.message) || e)}`, 'err');
+    } finally {
+      sh.loading = false;
+    }
+    renderShareLists();
+  }
+
+  function renderShareLists() {
+    const sh = shareStateInit();
+    const cat = sh.catalog || { conversation: { available: false }, outputs: [], memories: [] };
+
+    const convRow = $('#share-conv-row');
+    if (convRow) {
+      convRow.innerHTML = '';
+      const avail = !!(cat.conversation && cat.conversation.available);
+      const lab = el('label', 'share-row');
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = !!sh.conversation && avail;
+      cb.disabled = !avail;
+      cb.addEventListener('change', () => {
+        sh.conversation = cb.checked;
+        updateShareSendState();
+      });
+      lab.appendChild(cb);
+      const txt = el('span', null,
+        `${t('share.conversation')}`
+        + (cat.conversation && cat.conversation.title
+          ? ` — ${cat.conversation.title} (${cat.conversation.messages || 0})`
+          : ''));
+      lab.appendChild(txt);
+      convRow.appendChild(lab);
+    }
+
+    const outQ = (($('#share-out-q') || {}).value || '').trim().toLowerCase();
+    const outBox = $('#share-out-list');
+    if (outBox) {
+      outBox.innerHTML = '';
+      (cat.outputs || [])
+        .filter((o) => !outQ || `${o.path} ${o.name} ${o.folder}`.toLowerCase().includes(outQ))
+        .forEach((o) => {
+          const lab = el('label', 'share-row');
+          const cb = el('input');
+          cb.type = 'checkbox';
+          cb.checked = sh.outputs.has(o.path);
+          cb.addEventListener('change', () => {
+            if (cb.checked) sh.outputs.add(o.path); else sh.outputs.delete(o.path);
+            updateShareSendState();
+          });
+          lab.appendChild(cb);
+          const span = el('span');
+          span.appendChild(document.createTextNode(o.name || o.path));
+          span.appendChild(el('span', 'share-meta',
+            `${o.folder || ''} · ${o.path} · ${shareHumanSize(o.size)}`));
+          lab.appendChild(span);
+          outBox.appendChild(lab);
+        });
+    }
+
+    const memQ = (($('#share-mem-q') || {}).value || '').trim().toLowerCase();
+    const memBox = $('#share-mem-list');
+    if (memBox) {
+      memBox.innerHTML = '';
+      (cat.memories || [])
+        .filter((m) => !memQ || `${m.path} ${m.title} ${m.preview || ''}`.toLowerCase().includes(memQ))
+        .forEach((m) => {
+          const lab = el('label', 'share-row');
+          const cb = el('input');
+          cb.type = 'checkbox';
+          cb.checked = sh.memories.has(m.path);
+          cb.addEventListener('change', () => {
+            if (cb.checked) sh.memories.add(m.path); else sh.memories.delete(m.path);
+            updateShareSendState();
+          });
+          lab.appendChild(cb);
+          const span = el('span');
+          span.appendChild(document.createTextNode(m.title || m.path));
+          span.appendChild(el('span', 'share-meta',
+            `${m.type || ''} · ${m.updated || ''} · ${m.path}`));
+          if (m.preview) span.appendChild(el('span', 'share-meta', m.preview));
+          lab.appendChild(span);
+          memBox.appendChild(lab);
+        });
+    }
+  }
+
+  function showShareWarnings(warnings, elId) {
+    const box = $(elId || '#share-warnings');
+    if (!box) return;
+    box.innerHTML = '';
+    (warnings || []).filter(Boolean).forEach((w) => {
+      const div = el('div', 'share-warn', `${t('share.warnings')}: ${w}`);
+      box.appendChild(div);
+    });
+  }
+
+  function shareVisibility() {
+    const checked = document.querySelector('input[name="share-vis"]:checked');
+    return checked ? checked.value : 'email';
+  }
+
+  function syncShareVisibility() {
+    const sh = shareStateInit();
+    sh.visibility = shareVisibility();
+    const emailBlock = $('#share-email-block');
+    const publicBlock = $('#share-public-block');
+    if (emailBlock) emailBlock.hidden = sh.visibility !== 'email';
+    if (publicBlock) publicBlock.hidden = sh.visibility !== 'anyone';
+    updateShareSendState();
+  }
+
+  function updateShareSendState() {
+    const btn = $('#share-send');
+    if (!btn) return;
+    const vis = shareVisibility();
+    const confirmBox = $('#share-confirm-public');
+    btn.disabled = vis === 'anyone' && !(confirmBox && confirmBox.checked);
+  }
+
+  function parseShareEmails() {
+    const raw = (($('#share-emails') || {}).value || '');
+    return raw.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  async function sendShare() {
+    const sh = shareStateInit();
+    const cat = sh.catalog || {};
+    const includeConversation = !!sh.conversation && !!(cat.conversation && cat.conversation.available);
+    const outputs = [...sh.outputs];
+    const memories = [...sh.memories];
+    if (!includeConversation && !outputs.length && !memories.length) {
+      toast(t('share.pickItems'), 'err');
+      return null;
+    }
+    const visibility = shareVisibility();
+    const emails = visibility === 'email' ? parseShareEmails() : [];
+    const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (visibility === 'email' && (!emails.length || emails.some((e) => !emailRe.test(e)))) {
+      toast(t('share.emailInvalid'), 'err');
+      return null;
+    }
+    const confirmBox = $('#share-confirm-public');
+    if (visibility === 'anyone' && !(confirmBox && confirmBox.checked)) {
+      toast(t('share.publicConfirmNeeded'), 'err');
+      return null;
+    }
+    const btn = $('#share-send');
+    if (btn) btn.disabled = true;
+    try {
+      const data = await apiPost('/share', {
+        sid: state.sessionId || '',
+        conversation: includeConversation,
+        outputs,
+        memories,
+        visibility,
+        emails,
+        note: (($('#share-note-box') || {}).value || ''),
+        confirmPublic: visibility === 'anyone' ? !!(confirmBox && confirmBox.checked) : undefined,
+      });
+      renderShareResult(data);
+      showShareWarnings(data.warnings || []);
+      toast(t('share.done'));
+      return data;
+    } catch (e) {
+      toast(`${t('share.failed')}: ${String((e && e.message) || e)}`, 'err');
+      showShareWarnings([String((e && e.message) || e)]);
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+      updateShareSendState();
+    }
+  }
+
+  function renderShareResult(data) {
+    const box = $('#share-result');
+    if (!box || !data) return;
+    box.innerHTML = '';
+    box.appendChild(el('div', null,
+      `${t('share.done')} · ${(((data || {}).package || {}).path) || ''}`));
+    const share = data.share || {};
+    const addLink = (label, url) => {
+      if (!url) return;
+      const row = el('div', 'share-link-row');
+      row.appendChild(el('span', null, label));
+      const code = el('code', null, url);
+      row.appendChild(code);
+      const copyBtn = el('button', 'mini-btn', t('share.copy'));
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', () => copyTextValue(url).catch(() => {}));
+      row.appendChild(copyBtn);
+      box.appendChild(row);
+    };
+    box.appendChild(el('div', 'model-group', t('share.links')));
+    addLink(t('share.folderLink'), share.folderUrl);
+    addLink(t('share.zipLink'), share.zipUrl);
+  }
+
+  function openReceive() {
+    const modal = $('#receive-modal');
+    if (!modal) return;
+    const result = $('#receive-result');
+    if (result) result.innerHTML = '';
+    showShareWarnings([], '#receive-warnings');
+    modal.hidden = false;
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('FileReader'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function receiveShare() {
+    const sh = shareStateInit();
+    const btn = $('#receive-btn');
+    let body = null;
+    const fileInput = $('#receive-file');
+    const file = sh.receiveFile || (fileInput && fileInput.files && fileInput.files[0]);
+    if (file) {
+      if (file.size > 200 * 1024 * 1024) {
+        toast(t('share.tooBig'), 'err');
+        return null;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const b64 = dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl;
+        body = { upload: { name: file.name, data: b64 } };
+      } catch (e) {
+        toast(`${t('share.receiveFailed')}: ${String((e && e.message) || e)}`, 'err');
+        return null;
+      }
+    } else {
+      const link = (($('#receive-link') || {}).value || '').trim();
+      if (!link) {
+        toast(t('share.receiveLink'), 'err');
+        return null;
+      }
+      body = { link };
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const data = await apiPost('/share/receive', body);
+      renderReceiveResult(data);
+      showShareWarnings(data.warnings || [], '#receive-warnings');
+      toast(t('share.imported'));
+      return data;
+    } catch (e) {
+      toast(`${t('share.receiveFailed')}: ${String((e && e.message) || e)}`, 'err');
+      showShareWarnings([String((e && e.message) || e)], '#receive-warnings');
+      return null;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderReceiveResult(data) {
+    const box = $('#receive-result');
+    if (!box || !data) return;
+    box.innerHTML = '';
+    const imp = data.imported || {};
+    box.appendChild(el('div', null, `${t('share.imported')} · ${data.slug || ''}`));
+    if (imp.conversation) {
+      box.appendChild(el('div', 'share-meta',
+        `${t('share.conversationImported')}: ${imp.conversation}`));
+    }
+    (imp.outputs || []).forEach((p) => {
+      box.appendChild(el('div', 'share-meta', `${t('share.outputsImported')}: ${p}`));
+    });
+    (imp.memories || []).forEach((p) => {
+      box.appendChild(el('div', 'share-meta', `${t('share.memoriesImported')}: ${p}`));
+    });
+    if (data.note) box.appendChild(el('div', 'share-meta', data.note));
+  }
+
+  async function openMyShares() {
+    const modal = $('#shares-modal');
+    if (!modal) return;
+    modal.hidden = false;
+    const box = $('#shares-list');
+    if (box) box.textContent = t('share.loading');
+    let data = null;
+    try {
+      data = await apiGet('/share/list');
+    } catch (e) {
+      toast(`${t('share.failed')}: ${String((e && e.message) || e)}`, 'err');
+      data = { packages: [] };
+    }
+    renderMyShares(data);
+  }
+
+  function renderMyShares(data) {
+    const box = $('#shares-list');
+    if (!box) return;
+    box.innerHTML = '';
+    const pkgs = (data && data.packages) || [];
+    if (!pkgs.length) {
+      box.appendChild(el('div', 'share-meta', t('share.noPackages')));
+      return;
+    }
+    pkgs.forEach((pkg) => {
+      const row = el('div', 'share-row');
+      const span = el('span');
+      span.appendChild(document.createTextNode(pkg.slug || pkg.path || ''));
+      span.appendChild(el('span', 'share-meta',
+        [pkg.path || '', pkg.created || '', pkg.visibility || '', (pkg.emails || []).join(', '),
+         pkg.files != null ? `${pkg.files}` : '']
+          .filter(Boolean).join(' · ')));
+      row.appendChild(span);
+      if (pkg.folderUrl) {
+        const a = el('a', 'mini-btn', t('share.folderLink'));
+        a.href = pkg.folderUrl;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        row.appendChild(a);
+      }
+      if (pkg.zipUrl) {
+        const a = el('a', 'mini-btn', t('share.zipLink'));
+        a.href = pkg.zipUrl;
+        a.target = '_blank';
+        a.rel = 'noopener';
+        row.appendChild(a);
+      }
+      const revoke = el('button', 'mini-btn', t('share.revoke'));
+      revoke.type = 'button';
+      revoke.addEventListener('click', async () => {
+        const ok = await askConfirm(t('share.revoke'), t('share.confirmRevoke'), t('share.revoke'));
+        if (!ok) return;
+        try {
+          await apiPost('/share/revoke', { path: pkg.path });
+          toast(t('share.revoked'));
+          openMyShares();
+        } catch (e) {
+          toast(`${t('share.failed')}: ${String((e && e.message) || e)}`, 'err');
+        }
+      });
+      row.appendChild(revoke);
+      box.appendChild(row);
+    });
+  }
+
+  function bindShareModals() {
+    const closeTo = (sel, target) => {
+      const btn = $(sel);
+      if (btn) btn.addEventListener('click', () => {
+        const m = $(target);
+        if (m) m.hidden = true;
+      });
+    };
+    closeTo('#share-close', '#share-modal');
+    closeTo('#share-cancel', '#share-modal');
+    closeTo('#receive-close', '#receive-modal');
+    closeTo('#receive-cancel', '#receive-modal');
+    closeTo('#shares-close', '#shares-modal');
+    closeTo('#shares-cancel', '#shares-modal');
+
+    const shareBtn = $('#share-btn');
+    if (shareBtn) shareBtn.addEventListener('click', openShare);
+    const sendBtn = $('#share-send');
+    if (sendBtn) sendBtn.addEventListener('click', sendShare);
+    const receiveBtn = $('#receive-btn');
+    if (receiveBtn) receiveBtn.addEventListener('click', receiveShare);
+
+    document.querySelectorAll('input[name="share-vis"]').forEach((radio) => {
+      radio.addEventListener('change', syncShareVisibility);
+    });
+    const confirmBox = $('#share-confirm-public');
+    if (confirmBox) confirmBox.addEventListener('change', updateShareSendState);
+
+    const outQ = $('#share-out-q');
+    if (outQ) outQ.addEventListener('input', debounce(renderShareLists, 150));
+    const memQ = $('#share-mem-q');
+    if (memQ) memQ.addEventListener('input', debounce(renderShareLists, 150));
+
+    const fileInput = $('#receive-file');
+    if (fileInput) {
+      fileInput.addEventListener('change', () => {
+        const sh = shareStateInit();
+        sh.receiveFile = (fileInput.files && fileInput.files[0]) || null;
+      });
+    }
+  }
+
   /* ── agente (somente UFVAI) ───────────────────────────────────────── */
 
   function openAgents() {
@@ -4692,6 +5584,12 @@
       b.addEventListener('click', () => { $('#settings-modal').hidden = true; openModels(); });
       actions.appendChild(b);
       pane.appendChild(actions);
+      // v0.7.13 (sem bump): sequência do padrão + fallback, visível e editável
+      pane.appendChild(el('h3', null, t('mp.title')));
+      const mpBox = el('div');
+      mpBox.id = 'mp-section';
+      pane.appendChild(mpBox);
+      renderModelPolicySection(mpBox);
       pane.appendChild(el('h3', null, t('settings.providersTitle')));
       const list = el('div', 'setting-list');
       (state.providers || []).forEach((p) => {
@@ -5083,6 +5981,9 @@
       [t('session.context'), showContext],
       [t('session.exportMd'), exportConversation],
       [t('session.copyAll'), copyConversation],
+      [t('session.share'), openShare],
+      [t('session.receiveShare'), openReceive],
+      [t('session.myShares'), openMyShares],
       [t('session.background'), backgroundSession],
       [t('session.finalize'), askFinalize],
     ];
@@ -5285,14 +6186,22 @@
     // conversa **acompanhe** o conteúdo: texto que chega em pedaços, blocos
     // de ferramenta, anexos e o rodapé das mensagens mudam a altura depois do
     // último render (a rolagem ficava alguns pixels acima do fim).
+    //
+    // v0.7.13 (sem bump): observa também o `#thread` (encolhe quando o
+    // compositor cresce) e o ÚLTIMO `.msg` (cuja altura muda com KaTeX,
+    // Mermaid e imagens). A janela de bloqueio de 1,5 s saiu: quem decide
+    // agora é `state.autoScroll`, que só é desligado por GESTO REAL.
     if (window.ResizeObserver) {
-      const observer = new ResizeObserver(() => {
+      scrollObserver = new ResizeObserver(() => {
+        observeLastMessage();
         if (!state.autoScroll) return;
-        // logo após o usuário rolar para cima, não puxa a conversa de volta
-        if (Date.now() - lastUserScrollUp < 1500) return;
-        scrollToEnd(false);
+        scheduleScrollToEnd(false);
       });
-      observer.observe($('#messages'));
+      const box = $('#messages');
+      const thread = $('#thread');
+      if (box) scrollObserver.observe(box);
+      if (thread) scrollObserver.observe(thread);
+      observeLastMessage();
     }
 
     connectEvents();
@@ -5514,6 +6423,7 @@
     $('#agent-pill').addEventListener('click', openAgents);
     $('#variant-chip').addEventListener('click', openVariants);
 
+    bindShareModals();  // v0.7.13 (sem bump): compartilhar/receber via Drive
     $('#settings-btn').addEventListener('click', () => openSettings('geral'));
     $('#settings-close').addEventListener('click', () => { $('#settings-modal').hidden = true; });
     document.querySelectorAll('#settings-tabs .tab').forEach((btn) => {
@@ -5589,7 +6499,13 @@
       openFileInExplorer(ref.getAttribute('data-file'));
     });
 
+    // v0.7.13 (sem bump): touchstart/touchend dão origem ao delta do
+    // touchmove (sem isso o 1º arrasto no celular era lido contra 0).
+    $('#thread').addEventListener('touchstart', onTouchStart, { passive: true });
     $('#thread').addEventListener('touchmove', onScrollIntent, { passive: true });
+    $('#thread').addEventListener('touchend', onTouchEnd, { passive: true });
+    $('#thread').addEventListener('touchcancel', onTouchEnd, { passive: true });
+    document.addEventListener('keydown', onScrollKey);  // v0.7.13: PageUp/↑/Home pausam
 
     // v0.7.11-web26: explorador de arquivos
     $('#explorer-btn').addEventListener('click', () => {
@@ -5862,5 +6778,26 @@
     sessionGroup,
     conversationMarkdown,
     exportConversation,
+    // v0.7.13 (sem bump): política de modelo + compartilhar/receber
+    loadModelPolicy,
+    saveModelPolicy,
+    renderModelPolicySection,
+    openShare,
+    openReceive,
+    openMyShares,
+    sendShare,
+    receiveShare,
+    shareStateInit,
+    renderShareLists,
+    bindShareModals,
+    // v0.7.13 (sem bump): rolagem automática (testes de aceitação)
+    scrollToEnd,
+    scheduleScrollToEnd,
+    onThreadScroll,
+    onScrollIntent,
+    onTouchStart,
+    onTouchEnd,
+    noteNewContent,
+    resetScrollMemory,
   };
 })();

@@ -1,0 +1,1147 @@
+"""share.py — compartilhamento via Google Drive e recebimento (v0.7.13, sem bump).
+
+Pedido do autor (13/12/2026): "Criar a opção de compartilhar a conversa e
+compartilhar (via compartilhamento do google drive) os outputs, e também
+memórias selecionadas. crie um mecanismo para outro usuário receber." No
+checkpoint: "perguntar ao usuário e dar duas opções: selecionar o email para
+compartilhar ou explicar que o link se tornará público e qualquer pessoa com
+o link".
+
+Envio:
+1. monta um pacote em ``compartilhamentos/<slug>/`` com ``manifest.json``,
+   ``conversa/conversa.md``, ``outputs/…``, ``memoria/…``, ``LEIA-ME.txt`` e
+   ``pacote.zip``;
+2. aplica a permissão no Drive (``anyone`` com o link, ou ``user`` por e-mail)
+   e devolve os links.
+
+Recebimento:
+1. o outro usuário cola o link do ``pacote.zip`` (ou sobe o arquivo);
+2. o pacote é baixado, validado contra o manifesto (caminhos, tamanhos,
+   sha256) e importado em ``recebidos/<slug>/`` e em
+   ``vault/inbox/recebido-<slug>/`` — nunca sobrescreve nada existente.
+
+Segurança: só entram caminhos sob ``outputs-*`` e ``vault/`` (com exclusões);
+arquivos de chave nunca são lidos; o conteúdo é varrido por padrões de
+segredo; há limites de tamanho e de quantidade. A API do Drive usa a
+credencial ambiente do ambiente (Colab); sem ela, o pacote é montado
+localmente e o compartilhamento precisa ser feito à mão.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import tempfile
+import time
+import zipfile
+from datetime import datetime, timezone
+from typing import Any, Iterable, Mapping
+
+FORMAT = "ufvai-share/1"
+
+MAX_FILE_BYTES = 50 * 1024 * 1024          # 50 MB por arquivo
+MAX_TOTAL_BYTES = 300 * 1024 * 1024        # 300 MB descompactados
+MAX_ZIP_BYTES = 200 * 1024 * 1024          # 200 MB para download/importação
+MAX_FILES = 500
+MAX_LIST = 500
+SCAN_BYTES = 5 * 1024 * 1024               # varredura de segredo por arquivo
+
+EXCLUDED_VAULT_DIRS = frozenset({
+    ".obsidian", ".backups", ".trash", "embeddings_cache", "skills",
+})
+EXCLUDED_OUTPUT_DIRS = frozenset({
+    ".git", "__pycache__", ".ipynb_checkpoints", "node_modules",
+})
+
+SECRET_PATTERNS: tuple[tuple[re.Pattern[bytes], str], ...] = (
+    (re.compile(rb"AIza[0-9A-Za-z_\-]{35}"), "chave de API do Google"),
+    (re.compile(rb"sk-[A-Za-z0-9_\-]{20,}"), "chave de API (sk-)"),
+    (re.compile(rb"gh[pousr]_[A-Za-z0-9]{30,}"), "token do GitHub"),
+    (re.compile(rb"xox[baprs]-[A-Za-z0-9\-]{10,}"), "token do Slack"),
+    (re.compile(rb"AKIA[0-9A-Z]{16}"), "chave de acesso da AWS"),
+    (
+        re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+        "chave privada",
+    ),
+)
+KEYLIKE_NAMES = frozenset({
+    "keys_store.json", "keys_encryption_key.bin", ".gemini_key", "id_rsa",
+    "id_ed25519", "credentials.json", "token.json", ".env",
+})
+KEYLIKE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+class ShareError(ValueError):
+    """Erro de validação/negócio (mensagem em pt-BR, vira HTTP 400)."""
+
+
+# ── caminhos ────────────────────────────────────────────────────────────────
+
+def root_dir() -> str:
+    drive = "/content/drive/My Drive/PesquisAI"
+    return drive if os.path.isdir(drive) else os.path.join(
+        os.path.expanduser("~"), "PesquisAI"
+    )
+
+
+def _rel(path: str, base: str | None = None) -> str:
+    return os.path.relpath(path, base or root_dir()).replace(os.sep, "/")
+
+
+def _safe_join(base: str, rel: str) -> str:
+    """Junta ``rel`` a ``base`` recusando absoluto, ``..`` e links simbólicos."""
+    text = str(rel or "").replace("\\", "/").strip()
+    if not text or text.startswith("/"):
+        raise ShareError("Caminho vazio ou absoluto não é permitido.")
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ShareError(f"Caminho inválido: {rel!r}.")
+    full = os.path.normpath(os.path.join(base, *parts))
+    if not (full == base or full.startswith(base + os.sep)):
+        raise ShareError(f"Caminho fora da pasta permitida: {rel!r}.")
+    if os.path.islink(full):
+        raise ShareError("Atalhos (links simbólicos) não são compartilhados.")
+    return full
+
+
+def _check_output_rel(rel: str) -> str:
+    first = str(rel or "").replace("\\", "/").split("/")[0]
+    if not first.startswith("outputs-"):
+        raise ShareError(
+            f"Só é possível compartilhar arquivos de pastas outputs-* ({rel!r})."
+        )
+    return rel
+
+
+def _check_memory_rel(rel: str) -> str:
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p]
+    if len(parts) < 2 or parts[0] != "vault":
+        raise ShareError(f"Só é possível compartilhar notas da Minha memória ({rel!r}).")
+    if parts[1] in EXCLUDED_VAULT_DIRS:
+        raise ShareError(f"A pasta {parts[1]!r} da memória não é compartilhada.")
+    return rel
+
+
+def _is_keylike(name: str) -> bool:
+    base = os.path.basename(name).lower()
+    return base in KEYLIKE_NAMES or base.startswith(".env.") or base.endswith(KEYLIKE_SUFFIXES)
+
+
+# ── utilidades de arquivo ───────────────────────────────────────────────────
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _scan_secrets(path: str) -> str:
+    """Rótulo do padrão de segredo encontrado (ou ``""``)."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(SCAN_BYTES)
+    except OSError:
+        return ""
+    for pattern, label in SECRET_PATTERNS:
+        if pattern.search(data):
+            return label
+    return ""
+
+
+def _human(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def _title_of(path: str, text: str = "") -> str:
+    if text:
+        for line in text.splitlines():
+            if line.startswith("# "):
+                return line[2:].strip()[:160]
+        match = re.search(r'^title:\s*"?([^"\n]+)"?\s*$', text, re.M)
+        if match:
+            return match.group(1).strip()[:160]
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _read_text(path: str, limit: int = 200_000) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(limit)
+    except OSError:
+        return ""
+
+
+# ── catálogo para a interface ───────────────────────────────────────────────
+
+def list_outputs() -> list[dict[str, Any]]:
+    """Arquivos e pastas de ``outputs-*`` (mais recentes primeiro)."""
+    root = root_dir()
+    rows: list[dict[str, Any]] = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return rows
+    for name in names:
+        if not name.startswith("outputs-") or name.startswith("."):
+            continue
+        base = os.path.join(root, name)
+        if os.path.islink(base) or not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in EXCLUDED_OUTPUT_DIRS and not d.startswith(".")
+            ]
+            for filename in sorted(filenames):
+                if filename.startswith(".") or _is_keylike(filename):
+                    continue
+                full = os.path.join(dirpath, filename)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue
+                try:
+                    size = os.path.getsize(full)
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    continue
+                rows.append({
+                    "path": _rel(full, root),
+                    "name": filename,
+                    "folder": name,
+                    "size": size,
+                    "kind": "file",
+                    "mtime": int(mtime),
+                })
+                if len(rows) >= MAX_LIST:
+                    break
+            if len(rows) >= MAX_LIST:
+                break
+        if len(rows) >= MAX_LIST:
+            break
+    rows.sort(key=lambda row: (-row["mtime"], row["path"]))
+    return rows
+
+
+def list_memories() -> list[dict[str, Any]]:
+    """Notas ``.md`` da Minha memória (mais recentes primeiro)."""
+    root = root_dir()
+    vault = os.path.join(root, "vault")
+    rows: list[dict[str, Any]] = []
+    if not os.path.isdir(vault):
+        return rows
+    for dirpath, dirnames, filenames in os.walk(vault):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in EXCLUDED_VAULT_DIRS and not d.startswith(".")
+        ]
+        for filename in sorted(filenames):
+            if not filename.lower().endswith(".md") or filename.startswith("."):
+                continue
+            full = os.path.join(dirpath, filename)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            text = _read_text(full, 40_000)
+            meta_type = re.search(r"^type:\s*([^\n]+)$", text, re.M)
+            updated = re.search(r"^updated:\s*([^\n]+)$", text, re.M)
+            try:
+                mtime = int(os.path.getmtime(full))
+            except OSError:
+                mtime = 0
+            body = re.sub(r"^---.*?^---\s*", "", text, flags=re.S | re.M)
+            preview = " ".join(body.split())[:200]
+            rows.append({
+                "path": _rel(full, root),
+                "title": _title_of(full, text),
+                "type": (meta_type.group(1).strip() if meta_type else
+                         os.path.basename(os.path.dirname(full))),
+                "updated": (updated.group(1).strip()[:10] if updated else
+                            datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%d")),
+                "preview": preview,
+                "mtime": mtime,
+            })
+    rows.sort(key=lambda row: (-row["mtime"], row["path"]))
+    return rows[:MAX_LIST]
+
+
+# ── conversa ────────────────────────────────────────────────────────────────
+
+def conversation_markdown(sid: str, title: str = "") -> tuple[str, int]:
+    """Conversa da sessão em Markdown (texto, raciocínio e ferramentas)."""
+    from . import webapi
+
+    rows = webapi.messages(sid, limit=500)
+    lines = [
+        f"# {title or 'Conversa UFVAI'}",
+        "",
+        f"- Sessão: `{sid}`",
+        f"- Exportada em: {_now()}",
+        f"- Mensagens: {len(rows)}",
+        "",
+    ]
+    for row in rows:
+        who = "Usuário" if row.get("role") == "user" else (row.get("agent") or "UFVAI")
+        created = int(row.get("created") or 0)
+        if created > 10 ** 12:
+            created //= 1000
+        when = (
+            datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            if created else ""
+        )
+        model = row.get("model") or {}
+        head = f"## {who}" + (f" — {when}" if when else "")
+        if row.get("role") == "assistant" and model.get("id"):
+            head += f" · `{model.get('providerID')}/{model['id']}`"
+        lines += [head, ""]
+        if row.get("text"):
+            lines += [str(row["text"]).strip(), ""]
+        if row.get("reasoning"):
+            lines += [
+                "<details><summary>Raciocínio</summary>", "",
+                str(row["reasoning"]).strip()[:20_000], "", "</details>", "",
+            ]
+        for tool in row.get("tools") or []:
+            lines += [
+                f"<details><summary>Ferramenta: {tool.get('name')} "
+                f"({tool.get('status')})</summary>", "",
+            ]
+            if tool.get("input") is not None:
+                lines += [
+                    "```json",
+                    json.dumps(tool["input"], ensure_ascii=False)[:8_000],
+                    "```", "",
+                ]
+            if tool.get("output"):
+                lines += ["```", str(tool["output"])[:8_000], "```", ""]
+            lines += ["</details>", ""]
+        if row.get("error"):
+            lines += [f"> Erro registrado: {row['error']}", ""]
+    return "\n".join(lines), len(rows)
+
+
+# ── criação do pacote ───────────────────────────────────────────────────────
+
+def _collect_outputs(rel: str) -> list[tuple[str, str]]:
+    """``[(caminho absoluto, caminho relativo)]`` para um arquivo ou pasta."""
+    root = root_dir()
+    _check_output_rel(rel)
+    full = _safe_join(root, rel)
+    if not os.path.exists(full):
+        raise ShareError(f"Arquivo ou pasta não encontrado: {rel}")
+    if os.path.isfile(full):
+        return [(full, _rel(full, root))]
+    found: list[tuple[str, str]] = []
+    for dirpath, dirnames, filenames in os.walk(full):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in EXCLUDED_OUTPUT_DIRS and not d.startswith(".")
+        ]
+        for filename in sorted(filenames):
+            if filename.startswith(".") or _is_keylike(filename):
+                continue
+            path = os.path.join(dirpath, filename)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            found.append((path, _rel(path, root)))
+    if not found:
+        raise ShareError(f"A pasta {rel} não tem arquivos compartilháveis.")
+    return found
+
+
+def create_package(
+    sid: str = "",
+    conversation: bool = False,
+    outputs: Iterable[str] | None = None,
+    memories: Iterable[str] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Monta o pacote local e devolve o manifesto + caminhos."""
+    root = root_dir()
+    out_list = [str(item).strip() for item in (outputs or []) if str(item).strip()]
+    mem_list = [str(item).strip() for item in (memories or []) if str(item).strip()]
+    if not conversation and not out_list and not mem_list:
+        raise ShareError("Selecione ao menos um item: conversa, outputs ou memórias.")
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    slug = f"compartilhado-{stamp}-{secrets.token_hex(2)}"
+    base = os.path.join(root, "compartilhamentos", slug)
+    os.makedirs(base, exist_ok=True)
+
+    items: dict[str, Any] = {"conversation": None, "outputs": [], "memories": []}
+    warnings: list[str] = []
+    total = 0
+    count = 0
+
+    def _copy(src: str, rel_in_package: str) -> dict[str, Any]:
+        nonlocal total, count
+        if count >= MAX_FILES:
+            raise ShareError(f"O pacote pode ter no máximo {MAX_FILES} arquivos.")
+        size = os.path.getsize(src)
+        if size > MAX_FILE_BYTES:
+            raise ShareError(
+                f"{_rel(src, root)} tem {_human(size)} e excede o limite de "
+                f"{_human(MAX_FILE_BYTES)} por arquivo."
+            )
+        if total + size > MAX_TOTAL_BYTES:
+            raise ShareError(
+                f"O pacote excede o limite de {_human(MAX_TOTAL_BYTES)}."
+            )
+        label = _scan_secrets(src)
+        if label:
+            raise ShareError(
+                f"{_rel(src, root)} parece conter {label} e não foi incluído."
+            )
+        dest = os.path.join(base, *rel_in_package.split("/"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(src, dest)
+        total += size
+        count += 1
+        return {
+            "path": rel_in_package,
+            "sha256": _sha256(dest),
+            "bytes": size,
+        }
+
+    if conversation:
+        if not sid:
+            raise ShareError("Não há sessão aberta para compartilhar a conversa.")
+        from . import webapi
+
+        row = webapi.session(sid) or {}
+        title = str(row.get("title") or "Conversa UFVAI")
+        text, n_msgs = conversation_markdown(sid, title)
+        dest = os.path.join(base, "conversa", "conversa.md")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        size = os.path.getsize(dest)
+        total += size
+        count += 1
+        items["conversation"] = {
+            "path": "conversa/conversa.md",
+            "title": title,
+            "messages": n_msgs,
+            "sha256": _sha256(dest),
+            "bytes": size,
+        }
+
+    seen: set[str] = set()
+    for rel in out_list:
+        for src, src_rel in _collect_outputs(rel):
+            if src_rel in seen:
+                continue
+            seen.add(src_rel)
+            entry = _copy(src, f"outputs/{src_rel}")
+            entry["source"] = src_rel
+            items["outputs"].append(entry)
+
+    for rel in mem_list:
+        _check_memory_rel(rel)
+        src = _safe_join(root, rel)
+        if not os.path.isfile(src):
+            raise ShareError(f"Nota da memória não encontrada: {rel}")
+        if _is_keylike(src):
+            raise ShareError(f"Arquivo de chave não é compartilhado: {rel}")
+        src_rel = _rel(src, root)
+        if src_rel in seen:
+            continue
+        seen.add(src_rel)
+        entry = _copy(src, f"memoria/{src_rel[len('vault/'):]}")
+        entry["source"] = src_rel
+        entry["title"] = _title_of(src, _read_text(src, 40_000))
+        items["memories"].append(entry)
+
+    manifest = {
+        "format": FORMAT,
+        "created": _now(),
+        "slug": slug,
+        "note": str(note or "")[:2000],
+        "sender": {"label": "UFVAI"},
+        "items": items,
+    }
+    manifest_path = os.path.join(base, "manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+
+    readme = (
+        "PACOTE COMPARTILHADO DO UFVAI\n"
+        "=============================\n\n"
+        f"Slug: {slug}\n"
+        f"Criado em: {manifest['created']}\n"
+        f"Itens: conversa={'sim' if items['conversation'] else 'não'}, "
+        f"outputs={len(items['outputs'])}, memórias={len(items['memories'])}\n"
+        + (f"\nRecado do remetente:\n{note}\n" if note else "")
+        + "\nComo receber em outro UFVAI\n"
+        "----------------------------\n"
+        "1. Abra o UFVAI e escolha \"Receber compartilhamento\".\n"
+        "2. Cole o link do arquivo pacote.zip (ou suba o próprio pacote.zip).\n"
+        "3. O UFVAI valida o manifesto e importa em recebidos/<slug>/ e em\n"
+        "   Minha memória > inbox > recebido-<slug>/.\n\n"
+        "O manifesto.json traz o sha256 de cada arquivo: o conteúdo é verificado\n"
+        "na importação e nada existente é sobrescrito.\n"
+    )
+    with open(os.path.join(base, "LEIA-ME.txt"), "w", encoding="utf-8") as fh:
+        fh.write(readme)
+
+    zip_path = os.path.join(base, "pacote.zip")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for dirpath, _dirnames, filenames in os.walk(base):
+            for filename in sorted(filenames):
+                if filename == "pacote.zip":
+                    continue
+                full = os.path.join(dirpath, filename)
+                zf.write(full, os.path.relpath(full, base).replace(os.sep, "/"))
+    zip_size = os.path.getsize(zip_path)
+    if zip_size > MAX_ZIP_BYTES:
+        raise ShareError(
+            f"O pacote compactado tem {_human(zip_size)} e excede o limite de "
+            f"{_human(MAX_ZIP_BYTES)}."
+        )
+    manifest["zip"] = {
+        "path": "pacote.zip",
+        "sha256": _sha256(zip_path),
+        "bytes": zip_size,
+    }
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+
+    return {
+        "slug": slug,
+        "path": _rel(base, root),
+        "files": count,
+        "bytes": total,
+        "zip": _rel(zip_path, root),
+        "manifest": manifest,
+        "warnings": warnings,
+    }
+
+
+# ── Google Drive ────────────────────────────────────────────────────────────
+
+def _drive_service() -> Any:
+    """Serviço do Drive com a credencial ambiente (Colab). ``None`` se não houver."""
+    try:
+        import google.auth
+        from googleapiclient.discovery import build
+
+        creds, _ = google.auth.default()
+        return build("drive", "v3", credentials=creds, cache_discovery=False)
+    except Exception:  # noqa: BLE001 — sem Drive, o pacote continua local
+        return None
+
+
+def _q(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _drive_child(service: Any, parent_id: str, name: str, folder: bool) -> str:
+    mime = " and mimeType = 'application/vnd.google-apps.folder'" if folder else ""
+    query = f"name = '{_q(name)}' and '{parent_id}' in parents and trashed = false{mime}"
+    result = service.files().list(
+        q=query, fields="files(id,name)", pageSize=10,
+        supportsAllDrives=True, includeItemsFromAllDrives=True,
+    ).execute()
+    files = result.get("files") or []
+    return str(files[0]["id"]) if files else ""
+
+
+def _wait_drive_id(rel: str, attempts: int = 8, delay: float = 4.0) -> str:
+    """Localiza o caminho no Drive com novas tentativas.
+
+    Arquivos recém-criados via FUSE levam alguns segundos para aparecer na
+    API do Drive (sincronização) — sem espera, o compartilhamento logo após
+    montar o pacote falhava com "pasta não encontrada".
+    """
+    found = ""
+    for attempt in range(attempts):
+        found = drive_id_for_path(rel)
+        if found:
+            return found
+        if attempt + 1 < attempts:
+            time.sleep(delay)
+    return found
+
+
+def _wait_child(service: Any, parent_id: str, name: str, folder: bool,
+                attempts: int = 8, delay: float = 4.0) -> str:
+    found = ""
+    for attempt in range(attempts):
+        found = _drive_child(service, parent_id, name, folder)
+        if found:
+            return found
+        if attempt + 1 < attempts:
+            time.sleep(delay)
+    return found
+
+
+def drive_id_for_path(rel: str) -> str:
+    """Id no Drive de um caminho relativo à raiz PesquisAI (``""`` se não achar)."""
+    service = _drive_service()
+    if not service:
+        return ""
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return ""
+    try:
+        current = str(service.files().get(fileId="root", fields="id").execute()["id"])
+        for index, name in enumerate([os.path.basename(root_dir())] + parts):
+            nxt = _drive_child(service, current, name, index < len(parts))
+            if not nxt:
+                return ""
+            current = nxt
+    except Exception:  # noqa: BLE001
+        return ""
+    return current
+
+
+def drive_share(rel: str, visibility: str, emails: Iterable[str] | None = None) -> dict[str, Any]:
+    """Aplica a permissão no pacote e devolve os links."""
+    service = _drive_service()
+    if not service:
+        return {
+            "ok": False,
+            "error": (
+                "A API do Google Drive não está disponível neste ambiente. "
+                "O pacote foi montado; compartilhe a pasta manualmente."
+            ),
+        }
+    folder_id = _wait_drive_id(rel)
+    if not folder_id:
+        return {
+            "ok": False,
+            "error": "A pasta do pacote não foi encontrada no Drive (sincronização pendente?). Tente de novo em alguns segundos.",
+        }
+    applied: list[str] = []
+    try:
+        if visibility == "anyone":
+            service.permissions().create(
+                fileId=folder_id, body={"type": "anyone", "role": "reader"},
+                fields="id", supportsAllDrives=True,
+            ).execute()
+            applied.append("anyone")
+        else:
+            for email in emails or []:
+                service.permissions().create(
+                    fileId=folder_id,
+                    body={"type": "user", "role": "reader", "emailAddress": email},
+                    sendNotificationEmail=True, fields="id", supportsAllDrives=True,
+                ).execute()
+                applied.append(email)
+        zip_id = _wait_child(service, folder_id, "pacote.zip", False)
+        zip_url = ""
+        if zip_id:
+            meta = service.files().get(
+                fileId=zip_id, fields="id,name,webViewLink", supportsAllDrives=True
+            ).execute()
+            zip_url = str(
+                meta.get("webViewLink") or f"https://drive.google.com/file/d/{zip_id}/view"
+            )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"Não foi possível compartilhar no Drive: {exc}"[:300]}
+    return {
+        "ok": True,
+        "folderId": folder_id,
+        "folderUrl": f"https://drive.google.com/drive/folders/{folder_id}",
+        "zipId": zip_id,
+        "zipUrl": zip_url,
+        "applied": applied,
+    }
+
+
+def drive_revoke(rel: str) -> int:
+    """Remove as permissões de leitura (link público e e-mails). Devolve o total."""
+    service = _drive_service()
+    folder_id = drive_id_for_path(rel) if service else ""
+    if not folder_id:
+        raise ShareError("Não foi possível localizar a pasta do pacote no Drive.")
+    removed = 0
+    perms = service.permissions().list(
+        fileId=folder_id, fields="permissions(id,type,role,emailAddress)",
+        supportsAllDrives=True,
+    ).execute().get("permissions", [])
+    for perm in perms:
+        if perm.get("type") in ("anyone", "user") and perm.get("role") != "owner":
+            service.permissions().delete(
+                fileId=folder_id, permissionId=perm["id"], supportsAllDrives=True
+            ).execute()
+            removed += 1
+    return removed
+
+
+def drive_account() -> str:
+    """E-mail da conta do Drive (para o manifesto/LEIA-ME)."""
+    service = _drive_service()
+    if not service:
+        return ""
+    try:
+        about = service.about().get(fields="user(emailAddress)").execute()
+        return str((about.get("user") or {}).get("emailAddress") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# ── recebimento ─────────────────────────────────────────────────────────────
+
+def parse_drive_id(link: str) -> str:
+    """Extrai o id do arquivo de um link do Drive (ou aceita o id puro)."""
+    text = str(link or "").strip()
+    if not text:
+        raise ShareError("Informe o link do pacote compartilhado.")
+    for pattern in (
+        r"/file/d/([A-Za-z0-9_\-]{10,})",
+        r"/folders/([A-Za-z0-9_\-]{10,})",
+        r"[?&]id=([A-Za-z0-9_\-]{10,})",
+    ):
+        match = re.search(pattern, text)
+        if match:
+            return match.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_\-]{10,}", text):
+        return text
+    raise ShareError("Não foi possível identificar o arquivo no link informado.")
+
+
+def download_public(file_id: str, dest: str) -> int:
+    """Baixa um arquivo público do Drive (sem credencial)."""
+    import urllib.error
+    import urllib.request
+    from urllib.parse import quote
+
+    headers = {"User-Agent": "UFVAI/0.7.13"}
+
+    def _open(url: str, timeout: int = 90):
+        return urllib.request.urlopen(
+            urllib.request.Request(url, headers=headers), timeout=timeout
+        )
+
+    try:
+        response = _open(f"https://drive.google.com/uc?export=download&id={quote(file_id)}")
+        if "text/html" in str(response.headers.get("Content-Type", "")):
+            html = response.read(200_000).decode("utf-8", "replace")
+            response.close()
+            if "accounts.google.com" in html or "ServiceLogin" in html:
+                raise ShareError(
+                    "Este link não está público. Peça ao remetente para compartilhar "
+                    "com o seu e-mail ou para gerar o link público."
+                )
+            match = (
+                re.search(r'name="confirm" value="([^"]+)"', html)
+                or re.search(r"confirm=([0-9A-Za-z_\-]+)", html)
+            )
+            token = match.group(1) if match else "t"
+            response = _open(
+                "https://drive.usercontent.google.com/download"
+                f"?id={quote(file_id)}&export=download&confirm={token}",
+                timeout=180,
+            )
+        total = 0
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ZIP_BYTES:
+                    raise ShareError(
+                        f"O pacote excede o limite de {_human(MAX_ZIP_BYTES)}."
+                    )
+                fh.write(chunk)
+        return total
+    except urllib.error.HTTPError as exc:
+        raise ShareError(
+            f"Não foi possível baixar o pacote (HTTP {exc.code}). "
+            "Confirme que o link está acessível."
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ShareError(f"Não foi possível baixar o pacote: {exc.reason}") from exc
+
+
+def download_api(file_id: str, dest: str) -> int:
+    """Baixa com a credencial ambiente (arquivo compartilhado com a conta)."""
+    service = _drive_service()
+    if not service:
+        raise ShareError("A API do Google Drive não está disponível neste ambiente.")
+    from googleapiclient.http import MediaIoBaseDownload
+
+    request = service.files().get_media(fileId=file_id)
+    total = 0
+    with open(dest, "wb") as fh:
+        downloader = MediaIoBaseDownload(fh, request)
+        done = False
+        while not done:
+            _status, done = downloader.next_chunk()
+            total = fh.tell()
+            if total > MAX_ZIP_BYTES:
+                raise ShareError(f"O pacote excede o limite de {_human(MAX_ZIP_BYTES)}.")
+    return total
+
+
+def _unique_dir(base: str, name: str) -> str:
+    candidate = os.path.join(base, name)
+    index = 2
+    while os.path.exists(candidate):
+        candidate = os.path.join(base, f"{name}-{index}")
+        index += 1
+    return candidate
+
+
+def _unique_file(directory: str, name: str) -> str:
+    stem, ext = os.path.splitext(name)
+    candidate = os.path.join(directory, name)
+    index = 2
+    while os.path.exists(candidate):
+        candidate = os.path.join(directory, f"{stem}-{index}{ext}")
+        index += 1
+    return candidate
+
+
+def _imported_note(text: str, title: str, slug: str, source: str) -> str:
+    """Nota recebida: frontmatter do agente + metadados originais + corpo."""
+    original_meta = ""
+    body = text
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            original_meta = text[3:end].strip()
+            body = text[end + 4:].lstrip("\n")
+    head = [
+        "---",
+        f'title: "{title.replace(chr(34), chr(39))[:160]}"',
+        f"created: {_now()}",
+        "created_by: pesquisai",
+        f"updated: {_now()}",
+        "type: inbox",
+        "tags: [pesquisai/inbox]",
+        f"session_id: {os.environ.get('OPENCODE_SESSION_ID', '')}",
+        "status: review",
+        "source_language: pt-BR",
+        f'imported_from: "{slug}"',
+        f"imported_at: {_now()}",
+        f'original_path: "{source}"',
+        "evidence_refs: []",
+        "---",
+        "",
+        f"# {title}",
+        "",
+        f"> Nota recebida pelo compartilhamento `{slug}` (importada em {_now()}).",
+        "> Revise antes de usar: o conteúdo veio de outro usuário.",
+        "",
+    ]
+    if original_meta:
+        head += ["## Metadados da nota original", "", "```yaml", original_meta, "```", ""]
+    return "\n".join(head) + body.rstrip() + "\n"
+
+
+def import_package(zip_path: str, source: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Valida o pacote contra o manifesto e importa sem sobrescrever nada."""
+    root = root_dir()
+    try:
+        zf = zipfile.ZipFile(zip_path)
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ShareError("O arquivo enviado não é um pacote .zip válido.") from exc
+    with zf:
+        names = set(zf.namelist())
+        if "manifest.json" not in names:
+            raise ShareError("O pacote não tem manifest.json — não é um pacote do UFVAI.")
+        try:
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ShareError("O manifest.json do pacote é inválido.") from exc
+        if manifest.get("format") != FORMAT:
+            raise ShareError(
+                f"Formato de pacote não reconhecido: {manifest.get('format')!r}."
+            )
+        slug = re.sub(r"[^A-Za-z0-9_\-]", "-", str(manifest.get("slug") or "pacote"))[:80]
+        items = manifest.get("items") or {}
+        entries: list[tuple[str, dict[str, Any], str]] = []
+        conv = items.get("conversation")
+        if isinstance(conv, dict) and conv.get("path"):
+            entries.append(("conversation", conv, "conversa.md"))
+        for kind in ("outputs", "memories"):
+            for item in items.get(kind) or []:
+                if isinstance(item, dict) and item.get("path"):
+                    entries.append((kind, item, ""))
+        if not entries:
+            raise ShareError("O pacote não tem itens para importar.")
+
+        total = 0
+        for _kind, item, _name in entries:
+            path = str(item.get("path") or "")
+            parts = [p for p in path.split("/") if p not in ("", ".")]
+            if path.startswith("/") or any(p == ".." for p in parts) or not parts:
+                raise ShareError(f"Caminho inválido no manifesto: {path!r}.")
+            info = zf.getinfo(path)
+            if info.file_size > MAX_FILE_BYTES:
+                raise ShareError(f"Arquivo grande demais no pacote: {path}.")
+            total += info.file_size
+            if total > MAX_TOTAL_BYTES:
+                raise ShareError("O pacote excede o limite de tamanho para importação.")
+            data = zf.read(path)
+            if hashlib.sha256(data).hexdigest() != str(item.get("sha256") or ""):
+                raise ShareError(f"O conteúdo de {path} não confere com o manifesto.")
+
+        received = _unique_dir(os.path.join(root, "recebidos"), slug)
+        os.makedirs(received, exist_ok=True)
+        memory_dir = _unique_dir(os.path.join(root, "vault", "inbox"), f"recebido-{slug}")
+        os.makedirs(memory_dir, exist_ok=True)
+
+        imported: dict[str, Any] = {"conversation": None, "outputs": [], "memories": []}
+        warnings: list[str] = []
+        for kind, item, fixed_name in entries:
+            path = str(item["path"])
+            data = zf.read(path)
+            if kind == "conversation":
+                dest = os.path.join(received, "conversa.md")
+                with open(dest, "wb") as fh:
+                    fh.write(data)
+                imported["conversation"] = _rel(dest, root)
+                continue
+            if kind == "outputs":
+                source_rel = str(item.get("source") or path[len("outputs/"):])
+                if not source_rel.startswith("outputs-"):
+                    source_rel = f"outputs-recebidos/{os.path.basename(path)}"
+                dest = _safe_join(received, source_rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if os.path.exists(dest):
+                    dest = _unique_file(os.path.dirname(dest), os.path.basename(dest))
+                with open(dest, "wb") as fh:
+                    fh.write(data)
+                imported["outputs"].append(_rel(dest, root))
+                continue
+            text = data.decode("utf-8", "replace")
+            title = str(item.get("title") or os.path.splitext(os.path.basename(path))[0])
+            dest = _unique_file(memory_dir, os.path.basename(path))
+            with open(dest, "w", encoding="utf-8") as fh:
+                fh.write(_imported_note(text, title, slug, str(item.get("source") or path)))
+            imported["memories"].append(_rel(dest, root))
+    return {
+        "ok": True,
+        "slug": slug,
+        "source": dict(source or {}),
+        "imported": imported,
+        "warnings": warnings,
+        "note": str(manifest.get("note") or ""),
+    }
+
+
+# ── API usada pelas rotas da interface web ──────────────────────────────────
+
+def _package_info(base: str) -> dict[str, Any]:
+    root = root_dir()
+    manifest: dict[str, Any] = {}
+    try:
+        with open(os.path.join(base, "manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError):
+        manifest = {}
+    side: dict[str, Any] = {}
+    try:
+        with open(os.path.join(base, "compartilhamento.json"), "r", encoding="utf-8") as fh:
+            side = json.load(fh)
+    except (OSError, ValueError):
+        side = {}
+    items = manifest.get("items") or {}
+    return {
+        "slug": os.path.basename(base),
+        "path": _rel(base, root),
+        "created": str(manifest.get("created") or side.get("created") or ""),
+        "visibility": str(side.get("visibility") or ""),
+        "emails": list(side.get("emails") or []),
+        "folderUrl": str(side.get("folderUrl") or ""),
+        "zipUrl": str(side.get("zipUrl") or ""),
+        "bytes": int((manifest.get("zip") or {}).get("bytes") or 0),
+        "files": (
+            (1 if items.get("conversation") else 0)
+            + len(items.get("outputs") or [])
+            + len(items.get("memories") or [])
+        ),
+    }
+
+
+def api_catalog(sid: str = "") -> dict[str, Any]:
+    conversation: dict[str, Any] = {"available": False, "sid": "", "title": "", "messages": 0}
+    if sid:
+        try:
+            from . import webapi
+
+            row = webapi.session(sid) or {}
+            conversation = {
+                "available": bool(row),
+                "sid": sid,
+                "title": str(row.get("title") or ""),
+                "messages": len(webapi.messages(sid, limit=500)),
+            }
+        except Exception:  # noqa: BLE001 — catálogo não depende da conversa
+            conversation = {"available": False, "sid": sid, "title": "", "messages": 0}
+    return {
+        "ok": True,
+        "root": root_dir(),
+        "conversation": conversation,
+        "outputs": list_outputs(),
+        "memories": list_memories(),
+    }
+
+
+def api_create(body: Mapping[str, Any] | None) -> dict[str, Any]:
+    data = body if isinstance(body, Mapping) else {}
+    visibility = str(data.get("visibility") or "").strip()
+    if visibility not in ("email", "anyone"):
+        raise ShareError(
+            "Escolha como compartilhar: com uma pessoa (e-mail) ou com qualquer "
+            "pessoa que tiver o link."
+        )
+    emails: list[str] = []
+    if visibility == "email":
+        raw = data.get("emails")
+        if isinstance(raw, str):
+            raw = [part.strip() for part in re.split(r"[,;\s]+", raw) if part.strip()]
+        for item in raw or []:
+            email = str(item).strip()
+            if not EMAIL_RE.match(email):
+                raise ShareError(f"E-mail inválido: {email!r}.")
+            if email not in emails:
+                emails.append(email)
+        if not emails:
+            raise ShareError("Informe o e-mail de quem vai receber.")
+    elif data.get("confirmPublic") is False:
+        raise ShareError(
+            "Confirme que o link se tornará público antes de compartilhar."
+        )
+
+    created = create_package(
+        sid=str(data.get("sid") or "").strip(),
+        conversation=bool(data.get("conversation")),
+        outputs=data.get("outputs") or [],
+        memories=data.get("memories") or [],
+        note=str(data.get("note") or ""),
+    )
+    warnings = list(created["warnings"])
+    share = drive_share(created["path"], visibility, emails)
+    if not share.get("ok"):
+        warnings.append(str(share.get("error") or ""))
+    account = drive_account()
+    if account:
+        created["manifest"]["sender"]["email"] = account
+        with open(
+            os.path.join(root_dir(), created["path"], "manifest.json"),
+            "w", encoding="utf-8",
+        ) as fh:
+            json.dump(created["manifest"], fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    side = {
+        "created": created["manifest"]["created"],
+        "visibility": visibility,
+        "emails": emails,
+        "folderUrl": str(share.get("folderUrl") or ""),
+        "zipUrl": str(share.get("zipUrl") or ""),
+        "zipId": str(share.get("zipId") or ""),
+    }
+    with open(
+        os.path.join(root_dir(), created["path"], "compartilhamento.json"),
+        "w", encoding="utf-8",
+    ) as fh:
+        json.dump(side, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    return {
+        "ok": True,
+        "package": {
+            "slug": created["slug"],
+            "path": created["path"],
+            "files": created["files"],
+            "bytes": created["bytes"],
+            "zip": created["zip"],
+        },
+        "share": {
+            "visibility": visibility,
+            "folderUrl": str(share.get("folderUrl") or ""),
+            "zipUrl": str(share.get("zipUrl") or ""),
+            "zipId": str(share.get("zipId") or ""),
+            "emails": emails,
+        },
+        "warnings": [item for item in warnings if item],
+    }
+
+
+def api_list() -> dict[str, Any]:
+    base = os.path.join(root_dir(), "compartilhamentos")
+    rows: list[dict[str, Any]] = []
+    if os.path.isdir(base):
+        for name in sorted(os.listdir(base), reverse=True):
+            full = os.path.join(base, name)
+            if os.path.isdir(full) and os.path.isfile(os.path.join(full, "manifest.json")):
+                rows.append(_package_info(full))
+    rows.sort(key=lambda row: row.get("created") or "", reverse=True)
+    return {"ok": True, "packages": rows}
+
+
+def api_revoke(body: Mapping[str, Any] | None) -> dict[str, Any]:
+    data = body if isinstance(body, Mapping) else {}
+    rel = str(data.get("path") or "").strip()
+    if not rel.startswith("compartilhamentos/"):
+        raise ShareError("Informe o caminho do pacote em compartilhamentos/.")
+    _safe_join(root_dir(), rel)
+    removed = drive_revoke(rel)
+    side_path = os.path.join(root_dir(), rel, "compartilhamento.json")
+    try:
+        with open(side_path, "r", encoding="utf-8") as fh:
+            side = json.load(fh)
+        side.update({"visibility": "revogado", "folderUrl": "", "zipUrl": ""})
+        with open(side_path, "w", encoding="utf-8") as fh:
+            json.dump(side, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    except (OSError, ValueError):
+        pass
+    return {"ok": True, "revoked": removed}
+
+
+def api_receive(body: Mapping[str, Any] | None) -> dict[str, Any]:
+    data = body if isinstance(body, Mapping) else {}
+    upload = data.get("upload")
+    tmp_dir = tempfile.mkdtemp(prefix="ufvai-share-")
+    try:
+        if isinstance(upload, Mapping) and upload.get("data"):
+            try:
+                raw = base64.b64decode(str(upload["data"]), validate=False)
+            except (ValueError, TypeError) as exc:
+                raise ShareError("O arquivo enviado não pôde ser lido.") from exc
+            if len(raw) > MAX_ZIP_BYTES:
+                raise ShareError(f"O pacote excede o limite de {_human(MAX_ZIP_BYTES)}.")
+            zip_path = os.path.join(tmp_dir, "pacote.zip")
+            with open(zip_path, "wb") as fh:
+                fh.write(raw)
+            source = {"kind": "upload", "id": "", "name": str(upload.get("name") or "")}
+        else:
+            file_id = parse_drive_id(str(data.get("link") or ""))
+            zip_path = os.path.join(tmp_dir, "pacote.zip")
+            source = {"kind": "drive-link", "id": file_id}
+            try:
+                download_public(file_id, zip_path)
+            except ShareError:
+                # A permissão de link público leva alguns segundos para
+                # propagar; uma segunda tentativa resolve o caso comum de
+                # receber logo após o remetente compartilhar.
+                time.sleep(6)
+                try:
+                    download_public(file_id, zip_path)
+                except ShareError:
+                    # Link privado compartilhado com a conta: tenta pela API.
+                    download_api(file_id, zip_path)
+        return import_package(zip_path, source)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
