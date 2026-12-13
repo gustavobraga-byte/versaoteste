@@ -496,9 +496,9 @@ class _Handler(BaseHTTPRequestHandler):
         import urllib.request
         import urllib.error
 
-        suffix = path[len("/voz"):] or "/live"
+        suffix = path[len("/voz"):] or "/start"
         if suffix == "/":
-            suffix = "/live"
+            suffix = "/start"
         url = f"http://127.0.0.1:8010{suffix}"
         try:
             body = None
@@ -551,11 +551,17 @@ class _Handler(BaseHTTPRequestHandler):
                         return
                 except (urllib.error.URLError, OSError):
                     pass
+            # v0.7.12-fix: devolve a causa real (dependência faltante, processo
+            # morto, log) em vez de sempre culpar a pasta voice/.
+            detail = voice_autostart.last_error()
+            if not detail:
+                detail = "Verifique se a pasta voice/ está no projeto."
             self._json(
                 503,
                 {
                     "error": "O servidor de voz não pôde ser iniciado automaticamente. "
-                    "Verifique se a pasta voice/ está no projeto.",
+                    + detail,
+                    "log": str(voice_autostart.log_path()),
                 },
             )
 
@@ -661,10 +667,15 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
-        body = self._read_body()
         if path.startswith("/voz"):
+            # v0.7.11-web47-fix: NÃO chamar _read_body() antes do proxy —
+            # ele consome os bytes de Content-Length de self.rfile e o
+            # _voice_proxy tentava ler o mesmo corpo novamente: o servidor
+            # de voz recebia JSON vazio (422) e o gateway travava aguardando
+            # bytes já consumidos. O proxy lê o corpo cru uma única vez.
             self._voice_proxy(path, "POST")
             return
+        body = self._read_body()
         if path == "/__ufvai/focus":
             set_focus(str(body.get("sid") or ""), "tui")
             self._json(200, {"ok": True})

@@ -24,6 +24,45 @@ Compatível com o PesquisAI principal (v0.2.1+).
 ═════════════════════════════════════════════════════════════════════════
 Histórico de versões:
 ═══════════════════════════════════════════════════════════════════════
+  v0.7.13 — 04/12/2026: 🎙️ Voz sem eco · acompanhamento do motor · fila com confirmação · Drive primário
+    • VOZ (anti-eco): `echoCancellation`, `noiseSuppression` e `autoGainControl`
+      reaplicados após abrir o microfone; gate do worklet durante todo o TTS
+      + 300 ms de cauda; cobre Safari/Firefox e TTS via AudioContext.
+    • PÓS-COMANDO: modo acompanhamento (`_monitor_motor`) narra o andamento
+      REAL do motor via `consultar_andamento`; `enfileirar_ajuste` só enfileira
+      depois de confirmação explícita por voz (falha fechada).
+    • AVISO: a voz informa que o usuário pode fechar a janela e acompanhar no
+      UFVAI ou continuar conversando e recebendo atualizações.
+    • AGENTS.md: Regra Absoluta 7 — Drive é sempre primário; `~/PesquisAI`
+      somente fallback/offline, inclusive com `--auto`.
+    • `build-deb.sh`: inclui a pasta `voice/` no pacote offline.
+    • VALIDAÇÃO: `validar_seguro.py` 61/61; `pytest` de voz e sincronia de
+      versão aprovados. `.deb` 0.7.13-offline1 gerado.
+  v0.7.12 (sem bump, rev 01/12) — 01/12/2026: 🎙️ Ctrl+M abre seletor
+    (Google Live / LFM3-Omni) e inicia o ditado automaticamente; boot do
+    Colab sem erro de porta 8001 (reaproveita, libera ou escolhe porta
+    livre); licença MIT revisada sem uso comercial; Apoio no Sobre =
+    Departamento de Economia Rural da UFV; atalho Ctrl+M em 5 idiomas.
+    `.deb` 0.7.12-offline1 reconstruído.
+  v0.7.12 — 27/11/2026: 🎙️ Conversa ao vivo com voz + download do modelo local
+    • PEDIDO DO AUTOR: incluir a conversa ao vivo com voz na versão atual e
+      corrigir o download do modelo local (barra de progresso) e o proxy /voz.
+    • NOVO `voice/` (19 arquivos): FastAPI na porta 8010 com Gemini Live
+      (WebSocket) e LFM3-Omni-2B local (ASR/TTS/chat), páginas de escolha de
+      motor, download/load sob demanda, adaptador LoRA e fine-tuning.
+    • NOVO `pesquisai/voice_autostart.py`: sobe o servidor de voz na primeira
+      rota /voz/* sem exigir comando do usuário.
+    • `webui_server.py`: túnel WebSocket + proxy HTTP /voz/* e correção crítica
+      do POST (corpo lido duas vezes → 422 e travamento do gateway).
+    • `voice/server.py`: `hf download` (fallback `huggingface-cli`/API Python),
+      verificação de `returncode`, erro real em /api/local/status e detecção
+      de pesos também no cache HF.
+    • `voice/static/local.html`: barra com percentual, clique com feedback
+      imediato, polling a 1,2 s e erro com "Tentar novamente".
+    • `build-deb.sh`: `voice/` incluído no pacote .deb.
+    • VALIDAÇÃO: Tesla T4/CUDA 13, torch 2.14.1, hf_hub 1.33.0 — download
+      real de 4,1 GB, loaded=true, POST /voz/api/chat via gateway HTTP 200
+      com texto e áudio. LoRA exige torchao >=0,16 (não fatal).
   v0.7.11 — 06/11/2026: 🛡 VPN da UFV no Colab (OpenVPN em namespace isolado)
     • PEDIDO DO AUTOR: "o servidor do Colab conecte via internet via VPN da UFV"
       e, depois, "vai abrir uma tela logo quando iniciar para escolher se ele é
@@ -545,13 +584,15 @@ Histórico de versões:
 """
 
 # ── Versão semântica (SemVer) ──────────────────────────────────
-__version__: str = "0.7.11"
+__version__: str = "0.7.13"
 __brand__: str = "UFVAI"
 __brand_tagline__: str = "Pesquisa científica com integridade."
 
 # ── Metadados do release ───────────────────────────────────────
-__release_date__: str = "2026-11-21"
-__codename__: str = "Interface web46: onboarding com opção 'não adicionar chave' + modelos gratuitos disponíveis + expandir tudo persistente"
+# v0.7.13 — 04/12/2026: anti-eco na conversa ao vivo, acompanhamento do
+# motor, fila com confirmação por voz e Drive primário no AGENTS.md.
+__release_date__: str = "2026-12-04"
+__codename__: str = "Voz sem eco · acompanhamento do motor · fila com confirmação · Drive primário"
 
 # ── Identidade do projeto ──────────────────────────────────────
 __author__: str = "Gustavo Bastos Braga"
@@ -559,7 +600,7 @@ __author_email__: str = "gustavo.braga@ufv.br"
 __institution__: str = "Universidade Federal de Viçosa (UFV)"
 __registry__: str = "10356285004"
 __repo_url__: str = "https://github.com/gustavobraga-byte/PesquisAI"
-__license__: str = "MIT"
+__license__: str = "MIT — sem uso comercial"
 
 # ── Compatibilidade ────────────────────────────────────────────
 __pesquisai_min_version__: str = "0.2.1"
@@ -592,6 +633,14 @@ __components__: dict[str, str] = {
     "web44_models": "0.7.11-web44",       # NOVO web44: filtros + aviso <50k
     "web45_expand_all": "0.7.11-web45",   # NOVO web45: expandir tudo persistente
     "web46_onboarding_nokey": "0.7.11-web46",  # NOVO web46: "não adicionar chave" + gratuitos
+    "voice_live": "0.7.12",              # NOVO: Gemini Live (WebSocket /voz/ws/live)
+    "voice_local": "0.7.12",             # NOVO: LFM3-Omni-2B local (ASR/TTS/chat)
+    "voice_proxy": "0.7.12",             # NOVO: /voz/* no gateway (POST sem dupla leitura)
+    "voice_download_progress": "0.7.12", # barra de progresso real no download
+    "voice_anti_echo": "0.7.13",        # NOVO: gate do microfone durante o TTS + 300 ms
+    "voice_motor_monitor": "0.7.13",    # NOVO: modo acompanhamento (motor_update)
+    "voice_enqueue_confirm": "0.7.13",  # NOVO: fila do motor só após confirmação
+    "drive_primary": "0.7.13",          # NOVO: Regra Absoluta 7 (Drive primário)
 }
 
 # ── Idiomas suportados ─────────────────────────────────────────
@@ -630,12 +679,11 @@ __language_greetings__: dict[str, tuple[str, str, str]] = {
     ),
 }
 
-# ── Agências de fomento integradas ─────────────────────────────
+# ── Apoio institucional (exibido no "Sobre" da interface) ──────
+# Decisão do autor: substituir a lista de agências de fomento por apenas
+# o Departamento de Economia Rural da UFV.
 __supported_grant_agencies__: list[str] = [
-    # Brasil
-    "CNPq", "CAPES", "FAPEMIG", "FAPESP", "FINEP",
-    # Internacional
-    "NIH", "NSF", "ERC", "Wellcome", "Horizon_Europe",
+    "Departamento de Economia Rural da UFV",
 ]
 
 # ── Skills extras (v0.4.2.2) ────────────────────────────────────
@@ -690,6 +738,16 @@ __api_endpoints__: list[str] = [
     "POST /api/vpn/answer",         # NOVO v0.7.11: resposta da tela inicial
     "POST /api/ufvai/explorer/delete",  # NOVO web44: excluir arquivo/pasta
     "POST /api/onboarding/skip",        # NOVO web46: optar por não adicionar chave
+    "GET  /voz/start",                  # NOVO v0.7.12: escolha de motor de voz
+    "GET  /voz/live",                   # NOVO v0.7.12: conversa ao vivo
+    "GET  /voz/local",                  # NOVO v0.7.12: download/load do modelo local
+    "WS   /voz/ws/live",                # NOVO v0.7.12: tunnel WebSocket Gemini Live
+    "GET  /voz/api/local/status",       # NOVO v0.7.12: status + progresso
+    "POST /voz/api/local/download",     # NOVO v0.7.12: download sob demanda
+    "POST /voz/api/local/load",         # NOVO v0.7.12: load na memória
+    "POST /voz/api/chat",               # NOVO v0.7.12: chat/voz (ASR+LLM+TTS)
+    "POST /voz/api/transcribe",         # NOVO v0.7.12: transcrição local
+    "POST /voz/api/tts",                # NOVO v0.7.12: síntese local
 ]
 
 

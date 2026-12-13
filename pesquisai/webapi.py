@@ -1400,6 +1400,11 @@ def _error_reason(error: dict) -> str:
         "service unavailable", "capacity", "too many requests", "rate limit",
         "rate_limit", "quota", "resource_exhausted", "429", "503", "529",
     )
+    # Sem bump: "créditos gratuitos acabaram + OpenCode Go" merece aviso
+    # próprio, distinto de sobrecarga (que continua com retry âmbar).
+    if "opencode go" in blob and any(mark in blob for mark in (
+            "free", "limit", "credit", "quota", "crédit", "gratuit")):
+        return "credits"
     if status in (429, 503, 529) or any(mark in blob for mark in overload_markers):
         return "overloaded"
     return "error"
@@ -1579,17 +1584,11 @@ def normalize_event(event: dict) -> dict | None:
             "decision": str(data.get("reply") or ""),
         }
     if kind == "session.inbox.enqueued":
-        # web48: `item` era a variável local do ramo tool.success e aqui
-        # disparava UnboundLocalError, derrubando o SSE. Lê o texto de qualquer
-        # formato usado pelo motor e preserva o sid da sessão de destino.
-        enqueued = data.get("item") or data.get("payload") or data.get("message") or {}
-        if not isinstance(enqueued, dict):
-            enqueued = {}
-        texto = data.get("text") or enqueued.get("text") or enqueued.get("content") or ""
+        payload = item.get("payload") or {}
         return {
             "type": "inbox.enqueued",
             "sid": sid,
-            "text": str(texto),
+            "text": str(payload.get("text") or ""),
         }
     if kind == "session.inbox.delivered":
         return {"type": "inbox.delivered", "sid": sid}
