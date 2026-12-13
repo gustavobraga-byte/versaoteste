@@ -238,7 +238,7 @@ Section: science
 Priority: optional
 Architecture: $arch
 Provides: ufvai
-Depends: python3 (>= 3.10), python3-cryptography, python3-requests, python3-bs4, python3-yaml, curl, ca-certificates, git
+Depends: python3 (>= 3.10), python3-cryptography, python3-requests, python3-bs4, python3-yaml, curl, ca-certificates, git, unzip, xz-utils
 Recommends: tmux, xclip, xsel, openvpn, slirp4netns
 Suggests: nodejs, npm
 Installed-Size: $size

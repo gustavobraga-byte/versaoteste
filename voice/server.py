@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import uuid
+import asyncio
 import threading
 import logging
 from pathlib import Path
@@ -24,7 +25,12 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from engine import VoiceEngine
 from bridge import UFVAIBridge
-from live import LiveSession, DEFAULT_MODEL
+from live import (
+    LiveSession,
+    DEFAULT_MODEL,
+    motor_language,
+    normalize_live_options,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("lfm3-voz")
@@ -78,45 +84,129 @@ def common_js():
     )
 
 
-# Arquivo onde a chave Gemini informada pelo usuário é guardada (somente leitura
-# pelo processo local; nunca enviada a terceiros além da própria Gemini API).
-_GEMINI_KEY_FILE = BASE / ".gemini_key"
+# ── Cofre de chaves do UFVAI ────────────────────────────────────────────────
+# v0.7.12-fix: a chave da conversa ao vivo é salva EXATAMENTE como no fluxo
+# "Conectar provedor de IA" (pesquisai.security -> <base>/backups, cifrado).
+# Antes ficava em voice/.gemini_key (texto puro) e não sobrevivia às sessões.
+_PROJECT_ROOT = BASE.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+try:
+    from pesquisai.security import load_encrypted_keys, save_encrypted_keys
+    from pesquisai.onboarding import PROVIDERS, normalize_key, validate_key_format
+
+    _GOOGLE_ENV = PROVIDERS["google"]["env"]  # GOOGLE_GENERATIVE_AI_API_KEY
+except Exception as exc:  # pragma: no cover — voice/ rodando isolado
+    logger.warning("Cofre cifrado indisponível (%s); persistência desabilitada.", exc)
+    load_encrypted_keys = lambda _d: {}          # type: ignore
+    save_encrypted_keys = lambda _d, _k: False   # type: ignore
+    normalize_key = lambda raw: str(raw or "").strip()  # type: ignore
+    validate_key_format = lambda _p, k: (bool(k), "")   # type: ignore
+    _GOOGLE_ENV = "GOOGLE_GENERATIVE_AI_API_KEY"
+
+_LEGACY_KEY_FILE = BASE / ".gemini_key"  # apenas para migrar instalações antigas
+
+
+def _backup_dir() -> Path:
+    """Mesmo diretório de backup do app principal (DRIVE_BACKUP_DIR)."""
+    override = os.environ.get("PESQUISAI_BACKUP_DIR", "").strip()
+    if override:
+        return Path(override)
+    drive_base = Path("/content/drive/My Drive/PesquisAI")
+    if drive_base.is_dir() and os.access(drive_base, os.W_OK):
+        return drive_base / "backups"
+    return Path.home() / "PesquisAI" / "backups"
+
+
+def _stored_google_key() -> str:
+    """Lê a chave Google do cofre cifrado (igual ao Conectar provedor)."""
+    try:
+        return str(load_encrypted_keys(str(_backup_dir())).get("google", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _mirror_to_bashrc(key: str) -> None:
+    """Idêntico ao fluxo do provedor: export no ~/.bashrc, com marcador."""
+    try:
+        bashrc = os.path.expanduser("~/.bashrc")
+        marker = "# opencode-key-google"
+        lines: list[str] = []
+        if os.path.exists(bashrc):
+            with open(bashrc) as fh:
+                lines = fh.readlines()
+        lines = [
+            line for line in lines
+            if marker not in line and (_GOOGLE_ENV not in line or "export" not in line)
+        ]
+        lines.append(f'export {_GOOGLE_ENV}="{key}"  {marker}\n')
+        with open(bashrc, "w") as fh:
+            fh.writelines(lines)
+    except Exception:
+        pass
+
+
+def _store_google_key(key: str) -> bool:
+    """Grava no cofre cifrado e aplica no ambiente do processo de voz."""
+    store = load_encrypted_keys(str(_backup_dir()))
+    store["google"] = key
+    store["_env_google"] = _GOOGLE_ENV
+    if not save_encrypted_keys(str(_backup_dir()), store):
+        return False
+    os.environ[_GOOGLE_ENV] = key
+    # Compatibilidade com o cliente Gemini Live.
+    os.environ["GEMINI_API_KEY"] = key
+    os.environ["GOOGLE_API_KEY"] = key
+    _mirror_to_bashrc(key)
+    return True
+
+
+def _migrate_legacy_key() -> None:
+    """Move chave antiga de voice/.gemini_key para o cofre e apaga o arquivo."""
+    try:
+        if not _LEGACY_KEY_FILE.is_file() or _stored_google_key():
+            return
+        key = normalize_key(_LEGACY_KEY_FILE.read_text(encoding="utf-8"))
+        if key:
+            _store_google_key(key)
+        _LEGACY_KEY_FILE.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.warning("Falha ao migrar chave legada: %s", exc)
 
 
 def _saved_gemini_key() -> str:
-    try:
-        return _GEMINI_KEY_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
+    """Chave persistida no cofre (mantém compatibilidade com código antigo)."""
+    _migrate_legacy_key()
+    return _stored_google_key()
 
 
 @app.get("/api/gemini/key")
 def gemini_key_status():
     """Informa se há chave Gemini (valor nunca é devolvido ao navegador)."""
-    configured = bool(
+    in_env = bool(
         os.environ.get("GEMINI_API_KEY")
         or os.environ.get("GOOGLE_API_KEY")
-        or os.environ.get("GOOGLE_GENERATIVE_AI_API_KEY")
-        or _saved_gemini_key()
+        or os.environ.get(_GOOGLE_ENV)
     )
-    return {"configured": configured, "source": "ambiente" if (
-        os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        or os.environ.get("GOOGLE_GENERATIVE_AI_API_KEY")) else ("arquivo" if _saved_gemini_key() else "nenhuma")}
+    configured = in_env or bool(_saved_gemini_key())
+    source = "ambiente" if in_env else ("cofre" if _saved_gemini_key() else "nenhuma")
+    return {"configured": configured, "source": source}
 
 
 @app.post("/api/gemini/key")
 def gemini_key_save(payload: dict):
-    """Salva a chave Gemini digitada pelo usuário (equivale ao onboarding)."""
-    key = str(payload.get("key", "")).strip()
-    if not key:
-        return {"ok": False, "error": "Cole uma chave da Gemini API para continuar."}
+    """Salva a chave no MESMO cofre cifrado do 'Conectar provedor de IA'."""
+    key = normalize_key(payload.get("key", ""))
+    ok, msg = validate_key_format("google", key)
+    if not ok:
+        return {"ok": False, "error": msg or "Cole uma chave da Gemini API para continuar."}
     try:
-        _GEMINI_KEY_FILE.write_text(key, encoding="utf-8")
-        os.environ["GEMINI_API_KEY"] = key
-        os.environ["GOOGLE_API_KEY"] = key
-        return {"ok": True, "configured": True}
-    except OSError as exc:
+        if not _store_google_key(key):
+            return {"ok": False, "error": "Falha ao salvar a chave no cofre cifrado do UFVAI."}
+    except Exception as exc:
         return {"ok": False, "error": f"Não foi possível salvar a chave: {exc}"}
+    return {"ok": True, "configured": True, "source": "cofre"}
 
 
 @app.get("/start", response_class=HTMLResponse)
@@ -137,20 +227,43 @@ def key_page():
     return (BASE / "static" / "key.html").read_text(encoding="utf-8")
 
 
+def _model_weights_present() -> bool:
+    """Detecta os pesos em MODEL_DIR **ou** no cache do Hugging Face.
+
+    O download falhava (CLI antiga) mas o engine carregava do cache — a UI
+    dizia "não baixado" mesmo com 4,3 GB em disco. A checagem agora cobre
+    os dois lugares (v0.7.11-web47-fix).
+    """
+    from engine import MODEL_DIR
+
+    local = MODEL_DIR / "model.safetensors"
+    try:
+        if local.exists() and local.stat().st_size > 1_000_000_000:
+            return True
+    except OSError:
+        pass
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache("LiquidAI/LFM3-Omni-2B", "model.safetensors")
+        if cached:
+            return Path(cached).stat().st_size > 1_000_000_000
+    except Exception:  # noqa: BLE001 — cache é otimização, nunca derruba o status
+        pass
+    return False
+
+
 @app.get("/api/local/status")
 def local_status():
     """Estado do modelo local para a UI: baixado / carregando / pronto."""
-    from engine import MODEL_DIR
-    model_file = MODEL_DIR / "model.safetensors"
-    downloaded = model_file.exists() and model_file.stat().st_size > 1_000_000_000
     return {
-        "downloaded": downloaded,
+        "downloaded": _model_weights_present(),
         "loaded": engine.loaded,
         "loading": engine.loading,
         "downloading": _DL_STATE["running"],
         "percent": _DL_STATE["percent"],
         "progress": _DL_STATE["message"],
-        "error": engine.error,
+        "error": engine.error or _DL_STATE.get("error") or None,
     }
 
 
@@ -171,40 +284,74 @@ def local_load():
     return {"ok": True}
 
 
+_DL_STATE = {"running": False, "percent": 0, "message": "", "error": None}
+
+
+def _hf_download_cmd(model_dir: Path) -> list[str]:
+    """Comando de download compatível com a CLI HF instalada.
+
+    huggingface_hub >= 1.x removeu ``python -m huggingface_hub``; o comando
+    antigo falhava com ``No module named huggingface_hub.__main__`` e o
+    código marcava 100% de qualquer forma (v0.7.11-web47-fix).
+    """
+    import shutil
+
+    repo = "LiquidAI/LFM3-Omni-2B"
+    for exe in ("hf", "huggingface-cli"):
+        path = shutil.which(exe)
+        if path:
+            return [path, "download", repo, "--local-dir", str(model_dir)]
+    # Último recurso: API Python (sem depender de executável na PATH).
+    return [
+        sys.executable, "-c",
+        "from huggingface_hub import snapshot_download; "
+        f"snapshot_download({repo!r}, local_dir={str(model_dir)!r})",
+    ]
+
+
 def _download_model_bg():
+    import re
     import subprocess
     from engine import MODEL_DIR
 
-    _DL_STATE.update(running=True, percent=1, message="Iniciando download de ~4,1 GB…")
+    _DL_STATE.update(running=True, percent=0, message="Iniciando download de ~4,1 GB…", error=None)
     try:
-        cmd = [
-            sys.executable, "-m", "huggingface_hub", "cli", "download",
-            "LiquidAI/LFM3-Omni-2B", "--local-dir", str(MODEL_DIR),
-        ]
+        cmd = _hf_download_cmd(MODEL_DIR)
+        logger.info("Download do modelo local: %s", " ".join(cmd))
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         )
-        for line in proc.stdout or []:
-            line = line.strip()
-            if "%" in line:
-                import re
-                m = re.search(r"(\d{1,3})%", line)
+        # tqdm escreve com \r; o `for` só separa por \n — normalizar para
+        # extrair cada atualização de porcentagem (barra de progresso real).
+        for raw in proc.stdout or []:
+            for line in raw.replace("\r", "\n").split("\n"):
+                line = line.strip()
+                if not line:
+                    continue
+                m = re.search(r"(\d{1,3})\s*%", line)
                 if m:
-                    _DL_STATE["percent"] = int(m.group(1))
-            if line:
+                    pct = min(100, max(0, int(m.group(1))))
+                    if pct >= _DL_STATE["percent"]:
+                        _DL_STATE["percent"] = pct
                 _DL_STATE["message"] = line[-160:]
         proc.wait()
-        _DL_STATE["percent"] = 100
-        _DL_STATE["message"] = "Download concluído. Carregando modelo…"
+        if proc.returncode != 0:
+            detail = _DL_STATE["message"] or f"código de saída {proc.returncode}"
+            _DL_STATE.update(
+                error=f"Falha no download (código {proc.returncode}): {detail}"
+            )
+            logger.error("Download falhou: %s", _DL_STATE["error"])
+            return  # nunca fingir sucesso; finally limpa o estado "running"
+        _DL_STATE.update(percent=100, message="Download concluído. Carregando modelo…")
         engine.load()
+        if engine.error:
+            _DL_STATE["error"] = engine.error
     except Exception as exc:  # noqa: BLE001
+        _DL_STATE["error"] = str(exc)
         _DL_STATE["message"] = f"Erro: {exc}"
         logger.exception("Falha no download do modelo local")
     finally:
         _DL_STATE["running"] = False
-
-
-_DL_STATE = {"running": False, "percent": 0, "message": ""}
 
 
 @app.get("/live", response_class=HTMLResponse)
@@ -229,7 +376,29 @@ async def live_ws(ws: WebSocket):
         })
         await ws.close()
         return
-    session = LiveSession(ws, api_key=api_key)
+    # Canais de ajustes, em ordem de confiabilidade:
+    #  1) primeira mensagem JSON enviada pelo navegador (o proxy externo do
+    #     Colab pode remover a query string do upgrade WebSocket);
+    #  2) query string da URL (compatibilidade com versões anteriores).
+    raw = dict(ws.query_params)
+    by_message = False
+    try:
+        first = await asyncio.wait_for(ws.receive_json(), timeout=1.5)
+    except Exception:  # noqa: BLE001 — cliente antigo não envia nada
+        first = None
+    if isinstance(first, dict) and first.get("type") == "settings":
+        payload = first.get("settings") or first
+        for key in ("model", "voice", "tone", "accent", "grill", "lang", "thinking"):
+            if key in payload:
+                raw[key] = payload[key]
+        by_message = True
+    options = normalize_live_options(raw)
+    # Diagnóstico sem segredos: nunca registra a chave de API.
+    logger.info(
+        "Opções recebidas (query=%s, via mensagem=%s): %s",
+        dict(ws.query_params), by_message, raw,
+    )
+    session = LiveSession(ws, api_key=api_key, options=options)
     await session.run()
 
 
@@ -248,6 +417,7 @@ def status():
         "device": engine.device,
         "ufvai_available": bridge.available(),
         "live_model": DEFAULT_MODEL,
+        "motor_lang": motor_language(),
         "live_key_configured": bool(
             os.environ.get("GEMINI_API_KEY")
             or os.environ.get("GOOGLE_API_KEY")

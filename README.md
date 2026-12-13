@@ -1,7 +1,5 @@
 > 🖥️ **Variante web (`0.7.11-web`):** a pasta `UFVAI-v0.7.11-web/` troca o
-> `ttyd` pela **SPA oficial do OpenCode** na janela principal. Um proxy local
-> (porta 8002) injeta a autenticação e o **tema UFVAI** (navy + dourado) sem
-> expor a senha ao navegador. Guia: [`docs/OPENCODE_WEB.md`](docs/OPENCODE_WEB.md).
+> `ttyd (terminal)` por uma interface moderna remodelada.
 
 <div align="center">
 
@@ -13,16 +11,42 @@
 **Agente de IA para pesquisa científica · Universidade Federal de Viçosa**
 
 [![Site oficial](https://img.shields.io/badge/🌐_Site-ufvaisite-2E3242?style=for-the-badge)](https://der.ufv.br/ufvai/)
-[![Abrir no Colab](https://img.shields.io/badge/▶️_Começar_agora-Google_Colab-brightgreen?style=for-the-badge)](https://colab.research.google.com/github/gustavobraga-byte/versaoteste/blob/main/PesquisAI.ipynb)
+[![Abrir no Colab](https://img.shields.io/badge/▶️_Começar_agora-Google_Colab-brightgreen?style=for-the-badge)](https://colab.research.google.com/github/gustavobraga-byte/PesquisAI/blob/main/PesquisAI.ipynb)
 [![Apresentação](https://img.shields.io/badge/📊_Slides-ver_apresentação-C9A227?style=for-the-badge)](https://der.ufv.br/ufvai/#apresentacao)
 
-[![Versão](https://img.shields.io/badge/versão-0.7.11-orange.svg)]() [![Licença MIT](https://img.shields.io/badge/licença-MIT-blue.svg)](LICENSE) [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/) [![SisPPG/UFV](https://img.shields.io/badge/SisPPG-10356285004-blue.svg)](http://sisppg.ufv.br) [![LGPD](https://img.shields.io/badge/LGPD-conforme-success.svg)](PRIVACY.md)
+[![Versão](https://img.shields.io/badge/versão-0.7.13-orange.svg)]() [![Licença MIT](https://img.shields.io/badge/licença-MIT-blue.svg)](LICENSE) [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/) [![SisPPG/UFV](https://img.shields.io/badge/SisPPG-10356285004-blue.svg)](http://sisppg.ufv.br) [![LGPD](https://img.shields.io/badge/LGPD-conforme-success.svg)](PRIVACY.md)
 
 > Consulta dados oficiais do Brasil e literatura validada, cita cada fonte e declara honestamente quando não há evidência suficiente.
 
-[🌐 Site](https://der.ufv.br/ufvai/) · [📓 Colab](https://colab.research.google.com/github/gustavobraga-byte/versaoteste/blob/main/PesquisAI.ipynb) · [📘 Manual](MANUAL.md) · [📜 Termos v3](docs/TERMS_OF_USE.md) · [🔒 Privacidade v1.1](PRIVACY.md) · [📊 Telemetria](TELEMETRY.md) · [📝 Changelog](CHANGELOG.md)
+[🌐 Site](https://der.ufv.br/ufvai/) · [📓 Colab](https://colab.research.google.com/github/gustavobraga-byte/PesquisAI/blob/main/PesquisAI.ipynb) · [📘 Manual](MANUAL.md) · [📜 Termos v3](docs/TERMS_OF_USE.md) · [🔒 Privacidade v1.1](PRIVACY.md) · [📊 Telemetria](TELEMETRY.md) · [📝 Changelog](CHANGELOG.md)
 
 </div>
+
+## 🎙️ Conversa ao vivo com voz (v0.7.13)
+
+O UFVAI oferece conversa por voz pela própria interface web (rota `/voz`),
+sem abrir uma segunda porta:
+
+- **Google Live**: conversa ao vivo em tempo real (requer chave Gemini).
+- **Modelo local**: `LFM3-Omni-2B` (ASR/TTS/chat) baixado sob demanda, com
+  **barra de progresso** e execução em GPU (CUDA) ou CPU.
+- **Grill-me por voz**: entrevista que monta o comando final para o agente
+  de pesquisa, com aprovação por voz.
+- **Sem eco**: o microfone é silenciado durante toda a fala do assistente e
+  por **+300 ms** de cauda; `echoCancellation`, `noiseSuppression` e
+  `autoGainControl` são reaplicados após abrir o microfone.
+- **Acompanhamento do motor**: após executar, a voz narra o andamento real
+  (`consultar_andamento` / `motor_update`) e o usuário pode **fechar a janela
+  e acompanhar no UFVAI** ou continuar conversando.
+- **Fila do assistente com confirmação**: `enfileirar_ajuste` só insere o
+  prompt na fila do assistente UFVAI depois da confirmação por voz; se o
+  assistente estiver ocupado, o motor guarda o prompt no inbox e o executa ao
+  fim do turno, sem interromper o que já está rodando.
+
+O servidor de voz (`voice/server.py`, porta 8010) sobe automaticamente no
+primeiro acesso a `/voz/*`. O `.deb` já inclui `voice/`.
+
+---
 
 ---
 
@@ -83,7 +107,7 @@ O **UFVAI** (marca) roda sobre o motor **PesquisAI** (este código, arquitetura 
 
 ### Opção 1 — Google Colab (recomendada, ~2 min)
 
-1. Clique em **Começar agora** (badge no topo) ou acesse o [notebook](https://colab.research.google.com/github/gustavobraga-byte/versaoteste/blob/main/PesquisAI.ipynb);
+1. Clique em **Começar agora** (badge no topo) ou acesse o [notebook](https://colab.research.google.com/github/gustavobraga-byte/PesquisAI/blob/main/PesquisAI.ipynb);
 2. No Colab: **Ambiente de execução → Executar tudo** (`Ctrl+F9`);
 3. Aguarde a tela com a logomarca do UFVAI (~2 min) e clique em **ABRIR O UFVAI**;
 4. Na primeira vez: aceite os **Termos v2.2** informando **nome + e-mail** (LGPD art. 7º, V). Nas próximas: **"Bem-vindo de volta"** → *Continuar* (registra 1 linha `usuario_ativo` por clique).
@@ -91,7 +115,7 @@ O **UFVAI** (marca) roda sobre o motor **PesquisAI** (este código, arquitetura 
 ### Opção 2 — Local (`uv`, desenvolvedores)
 
 ```bash
-git clone https://github.com/gustavobraga-byte/versaoteste.git
+git clone https://github.com/gustavobraga-byte/PesquisAI.git
 cd PesquisAI
 uv sync
 # consulte o MANUAL.md para detalhes
@@ -105,7 +129,7 @@ Funciona **100% offline** em Debian/Ubuntu com LLM local (Ollama). Ideal para si
 
 ```bash
 # amd64 (x86_64)
-wget https://github.com/gustavobraga-byte/versaoteste/raw/main/debs/pesquisai_0.7.11-web2_amd64.deb -O /tmp/pesquisai.deb && \
+wget https://github.com/gustavobraga-byte/PesquisAI/raw/main/debs/pesquisai_0.7.13-offline1_amd64.deb -O /tmp/pesquisai.deb && \
 sudo apt install /tmp/pesquisai.deb -y && rm /tmp/pesquisai.deb
 
 ufvai --doctor          # confere Python, ttyd, motor e portas
@@ -113,7 +137,7 @@ ufvai --engine-install  # instala o motor OpenCode 2.x (sem sudo)
 ufvai                   # abre a interface em http://localhost:8001
 ```
 
-> ℹ️ **`.deb` 0.7.11 (06/11/2026):** empacotado a partir da árvore **0.7.11** e validado
+> ℹ️ **`.deb` 0.7.13 (04/12/2026):** empacotado a partir da árvore **0.7.13** e validado
 > contra o **OpenCode 2.2.5** (motor V2). Há pacotes **amd64** e **arm64**; o ttyd vai
 > embutido e as dependências Python vêm do `apt` (sem `pip` no postinst). O motor
 > **não** é embutido (~240 MB) — instale com `ufvai --engine-install`.
@@ -174,6 +198,8 @@ O agente opera por *skills* — cada uma conecta a uma fonte ou capacidade.
 
 | Versão | Data | Destaques |
 |--------|------|-----------|
+| **0.7.13** | 04/12/2026 | 🎙️ **Voz sem eco** — gate do microfone durante o TTS + 300 ms, `autoGainControl` reaplicado; **acompanhamento do motor** (`consultar_andamento` / `motor_update`); **fila com confirmação por voz** (`enfileirar_ajuste`, falha fechada); aviso para fechar a janela ou continuar conversando · 🛡 **Drive primário** no `AGENTS.md` (Regra 7) · 📦 `build-deb.sh` inclui `voice/` |
+| **0.7.12** | 27/11/2026 | 🎙️ **Conversa ao vivo com voz** (Gemini Live + LFM3-Omni-2B local), download com barra de progresso e proxy `/voz` sem dupla leitura; Ctrl+M e boot sem erro de porta |
 | **0.7.11** | 06/11/2026 | 🛡 **VPN da UFV no Colab** — OpenVPN em **namespace isolado** (`unshare -Urn` + `slirp4netns`) + **SOCKS5** em `127.0.0.1:1081`; tela inicial **“Você é aluno(a) da UFV?”** e painel **CPF/senha**; credenciais cifradas opcionais; split tunnel e aviso de 1 dispositivo por CPF (`GET /api/vpn`, `POST /api/vpn/*`) |
 | **0.7.10** | 05/11/2026 | 🧭 **Onboarding de primeiro uso** — depois dos Termos, o usuário sem chave escolhe **"já tenho provedor"** ou **"não tenho / não sei"**; as opções trazem **Google Gemini (recomendado, grátis)**, **NVIDIA**, **OpenRouter** e **OpenCode Go (pago)**, cada uma com tutorial, link e campo para colar a chave; chave do Google vira `GOOGLE_GENERATIVE_AI_API_KEY` e o padrão é o **Gemini Flash-Lite Latest · high** (`GET /api/onboarding`, `POST /api/onboarding/key`) |
 | **0.7.9** | 04/11/2026 | 🔑 **Chaves de API e free tier** — o modal de Provedores mostra **como obter chave gratuita** (OpenRouter `:free` e NVIDIA) quando não há nenhuma salva; **seletor de gratuitos** e **modelo padrão** (`/api/free_models`, `/api/default_model`); aviso de responsabilidade na abertura ([`docs/CHAVES_API.md`](docs/CHAVES_API.md) · [guia visual em HTML](docs/chaves-api-tutorial.html)) · 💾 **⚙ Autosave** com intervalo (1–60 min) e escopo (ativa / todas / escolhidas) |
@@ -245,8 +271,8 @@ Interface web `:8001` (Colab) com tela de Termos v2.2 (nome+e-mail+IP, opt-out) 
 
 ```
 BRAGA, Gustavo Bastos. UFVAI: agente de inteligência artificial para pesquisa
-científica. Versão 0.7.11. Viçosa: Universidade Federal de Viçosa, 2026.
-Disponível em: https://colab.research.google.com/github/gustavobraga-byte/versaoteste/.
+científica. Versão 0.7.13. Viçosa: Universidade Federal de Viçosa, 2026.
+Disponível em: https://colab.research.google.com/github/gustavobraga-byte/PesquisAI/.
 Acesso em: DD mês. AAAA.
 
 Projeto registrado no SisPPG/UFV sob nº 10356285004.
@@ -261,9 +287,9 @@ Verificar autenticidade em: http://sisppg.ufv.br
   title        = {{UFVAI}: Agente de Intelig{\^e}ncia Artificial
                   para Pesquisa Cient{\'\i}fica},
   year         = {2026},
-  version      = {0.7.11},
+  version      = {0.7.13},
   institution  = {Universidade Federal de Vi{\c{c}}osa (UFV)},
-  url          = {https://colab.research.google.com/github/gustavobraga-byte/versaoteste/}
+  url          = {https://colab.research.google.com/github/gustavobraga-byte/PesquisAI/}
 }
 ```
 
@@ -334,6 +360,6 @@ Desenvolvido por **Gustavo Bastos Braga** — Universidade Federal de Viçosa (D
 
 <div align="center">
 
-Feito com 💙 para impulsionar a ciência brasileira · UFVAI v0.7.11 · SisPPG/UFV nº 10356285004
+Feito com 💙 para impulsionar a ciência brasileira · UFVAI v0.7.13 · SisPPG/UFV nº 10356285004
 
 </div>

@@ -12,8 +12,11 @@
   .sub{color:var(--ink-muted);font-size:.87rem;margin-bottom:1.2rem;text-align:center}
   .panel{width:100%;padding:1.3rem;margin-bottom:1rem}
   .panel b{display:block;margin-bottom:.3rem}
-  .progress{width:100%;height:8px;background:var(--code-bg);border-radius:6px;margin-top:1rem;overflow:hidden;display:none}
-  .progress>div{height:100%;background:var(--grad);width:0;transition:width .5s}
+  .progress{width:100%;height:10px;background:var(--code-bg);border-radius:6px;margin-top:1rem;overflow:hidden;display:none}
+  .progress>div{height:100%;background:var(--grad);width:0;transition:width .4s ease}
+  #progLabel{display:none;justify-content:space-between;font-family:var(--font-mono,monospace);
+    font-size:.78rem;color:var(--ink-muted);margin-top:.35rem}
+  #dlStatus.err{color:#ff8a8a;font-weight:600}
   .orb{width:130px;height:130px;font-size:2.4rem;display:none;margin:.5rem auto}
   #state{color:var(--ink-muted);min-height:1.4rem;font-size:.88rem;margin-bottom:.6rem}
   .row{display:flex;gap:.7rem;flex-wrap:wrap;justify-content:center}
@@ -36,6 +39,7 @@
     <div class="muted" id="dlStatus">Checando o disco.</div>
     <div style="margin-top:1rem"><button class="btn" id="dlBtn" disabled>Baixar modelo</button></div>
     <div class="progress" id="prog"><div id="progBar"></div></div>
+    <div id="progLabel"><span id="progPct">0%</span><span id="progHint">Baixando modelo…</span></div>
   </div>
 
   <div class="orb idle" id="orb">
@@ -73,21 +77,54 @@ function log(role,text){const d=document.createElement('div');d.className='turn 
   d.textContent=text;logEl.appendChild(d);d.scrollIntoView({behavior:'smooth'});return d;}
 function setOrb(a){orb.classList.toggle('active',a);orb.classList.toggle('listening',a);}
 
-async function checkModel(){
-  const d=await(await fetch(ufvaiVoiceBase+'/api/local/status')).json();
-  const btn=document.getElementById('dlBtn'),st=document.getElementById('modelState'),ds=document.getElementById('dlStatus');
-  if(d.loaded){st.textContent='Modelo pronto';ds.textContent='Pode conversar.';btn.style.display='none';startChat();}
-  else if(d.downloaded){st.textContent='Modelo no disco';ds.textContent='Clique para carregar (~9 GB RAM).';
-    btn.disabled=false;btn.textContent='Carregar modelo';btn.onclick=loadModel;}
-  else if(d.downloading){st.textContent='Baixando…';ds.textContent=d.progress||'Aguarde.';btn.disabled=true;
-    document.getElementById('prog').style.display='block';document.getElementById('progBar').style.width=(d.percent||5)+'%';
-    setTimeout(checkModel,5000);}
-  else if(d.loading){st.textContent='Carregando…';ds.textContent='~1 min na CPU.';btn.disabled=true;setTimeout(checkModel,4000);}
-  else{st.textContent='Modelo não baixado';ds.textContent='Clique em baixar (4,1 GB, uma vez).';
-    btn.disabled=false;btn.textContent='Baixar modelo';btn.onclick=downloadModel;}
+let pollTimer=null;
+function showProgress(on,pct,hint){
+  const p=document.getElementById('prog'),l=document.getElementById('progLabel');
+  p.style.display=on?'block':'none';l.style.display=on?'flex':'none';
+  if(on){const n=Math.max(0,Math.min(100,Math.round(pct||0)));
+    document.getElementById('progBar').style.width=n+'%';
+    document.getElementById('progPct').textContent=n+'%';
+    if(hint)document.getElementById('progHint').textContent=hint;}
 }
-async function downloadModel(){await fetch(ufvaiVoiceBase+'/api/local/download',{method:'POST'});checkModel();}
-async function loadModel(){await fetch(ufvaiVoiceBase+'/api/local/load',{method:'POST'});checkModel();}
+function scheduleCheck(ms){clearTimeout(pollTimer);pollTimer=setTimeout(checkModel,ms||4000);}
+async function checkModel(){
+  const btn=document.getElementById('dlBtn'),st=document.getElementById('modelState'),ds=document.getElementById('dlStatus');
+  let d;
+  try{d=await(await fetch(ufvaiVoiceBase+'/api/local/status')).json();}
+  catch(e){ds.textContent='Servidor indisponível: '+e.message;ds.classList.add('err');scheduleCheck(4000);return;}
+  ds.classList.remove('err');
+  if(d.error){st.textContent='Falha no modelo';ds.textContent=d.error;ds.classList.add('err');
+    showProgress(false);btn.disabled=false;btn.textContent='Tentar novamente';btn.onclick=downloadModel;
+    scheduleCheck(8000);return;}
+  if(d.loaded){st.textContent='Modelo pronto';ds.textContent='Pode conversar.';btn.style.display='none';startChat();return;}
+  if(d.downloading){st.textContent='Baixando…';ds.textContent=d.progress||'Aguarde.';
+    showProgress(true,d.percent||1,'Baixando modelo…');btn.disabled=true;btn.textContent='Baixando…';
+    scheduleCheck(1200);return;}
+  if(d.loading){st.textContent='Carregando…';ds.textContent='Carregando na memória (GPU: ~30 s; CPU: ~1 min).';
+    showProgress(true,100,'Carregando modelo na memória…');btn.disabled=true;scheduleCheck(2500);return;}
+  if(d.downloaded){st.textContent='Modelo no disco';ds.textContent='Clique para carregar (~9 GB RAM).';
+    btn.disabled=false;btn.textContent='Carregar modelo';btn.onclick=loadModel;showProgress(false);return;}
+  st.textContent='Modelo não baixado';ds.textContent='Clique em baixar (4,1 GB, uma vez).';
+  btn.disabled=false;btn.textContent='Baixar modelo';btn.onclick=downloadModel;showProgress(false);
+}
+async function downloadModel(){
+  const btn=document.getElementById('dlBtn'),ds=document.getElementById('dlStatus');
+  btn.disabled=true;btn.textContent='Baixando…';ds.classList.remove('err');
+  ds.textContent='Preparando download…';showProgress(true,1,'Iniciando download…');
+  try{
+    const r=await fetch(ufvaiVoiceBase+'/api/local/download',{method:'POST'});
+    const d=await r.json();
+    if(!d.ok&&d.error)throw new Error(d.error);
+  }catch(e){ds.textContent=e.message;ds.classList.add('err');
+    btn.disabled=false;btn.textContent='Tentar novamente';showProgress(false);return;}
+  scheduleCheck(800);
+}
+async function loadModel(){
+  const btn=document.getElementById('dlBtn');btn.disabled=true;btn.textContent='Carregando…';
+  showProgress(true,100,'Carregando modelo na memória…');
+  try{await fetch(ufvaiVoiceBase+'/api/local/load',{method:'POST'});}
+  finally{scheduleCheck(1200);}
+}
 function maybeShowCommand(){const m=cmdBuffer.match(/<<<COMANDO_UFVAI>>>([\s\S]*?)<<<FIM_COMANDO>>>/);
   if(m){const t=m[1].trim();if(!cmdShown||document.getElementById('cmdText').textContent!==t){
     cmdShown=true;document.getElementById('cmdText').textContent=t;
@@ -122,9 +159,15 @@ document.getElementById('restartBtn').onclick=()=>{logEl.innerHTML='';cmdBuffer=
 function startChat(){document.getElementById('dlPanel').style.display='none';
   orb.style.display='grid';document.getElementById('composer').style.display='flex';
   document.getElementById('restartBtn').style.display='';
-  stateEl.textContent='Fale ou digite sobre seu trabalho.';
-  sendText('Olá! Quero montar um comando para o UFVAI.',true);}
-orb.onclick=async()=>{if(busy)return;if(recording){mediaRecorder.stop();return;}
+  stateEl.textContent='Ouvindo — fale sobre seu trabalho.';
+  sendText('Olá! Quero montar um comando para o UFVAI.',true);
+  // Ditado automático após escolher o LFM3-Omni: não exige clique na orbe.
+  setTimeout(startDictation,600);}
+async function startDictation(){
+  if(busy)return;
+  if(recording){if(mediaRecorder)mediaRecorder.stop();return;}
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    stateEl.textContent='Microfone indisponível neste navegador.';return;}
   try{const stream=await navigator.mediaDevices.getUserMedia({audio:true});
     mediaRecorder=new MediaRecorder(stream);audioChunks=[];
     mediaRecorder.ondataavailable=e=>audioChunks.push(e.data);
@@ -133,9 +176,11 @@ orb.onclick=async()=>{if(busy)return;if(recording){mediaRecorder.stop();return;}
       stateEl.textContent='Transcrevendo…';
       try{const d=await(await fetch(ufvaiVoiceBase+'/api/transcribe',{method:'POST',body:fd})).json();
         if(d.text){log('user',d.text);sendText(d.text,true);}else if(d.error)log('sys','⚠️ '+d.error);}
-      catch{log('sys','Erro no áudio.');}stateEl.textContent='Toque para falar de novo.';};
-    mediaRecorder.start();recording=true;setOrb(true);stateEl.textContent='Ouvindo… toque para parar';}
-  catch(e){stateEl.textContent='Microfone bloqueado: '+e.message;}};
+      catch{log('sys','Erro no áudio.');}stateEl.textContent='Ouvindo — fale sobre seu trabalho';};
+    mediaRecorder.start();recording=true;setOrb(true);
+    stateEl.textContent='Ouvindo — fale sobre seu trabalho';}
+  catch(e){stateEl.textContent='Microfone bloqueado: '+e.message;}}
+orb.onclick=startDictation;
 checkModel();
 </script>
 </body>

@@ -34,7 +34,8 @@
   <div class="intro">
     <h1><b>Conversa ao vivo por voz</b></h1>
     <p>Escolha como deseja conversar. Em ambos os modos o assistente faz uma
-    <b>entrevista</b> para entender seu trabalho e entrega o comando pronto para o UFVAI.</p>
+    <b>entrevista</b> para entender seu trabalho e entrega o comando pronto para o UFVAI.
+    O <b>ditado começa automaticamente</b> assim que você escolher — sem cliques extras.</p>
   </div>
 
   <div class="cards">
@@ -92,8 +93,8 @@ async function checkGoogle(){
   }catch{ document.getElementById('googleStatus').textContent='Servidor de voz indisponível.'; }
 }
 // Sem chave -> tela de pedido de chave (igual ao início do UFVAI); com chave -> direto.
-document.getElementById('cardGoogle').onclick=()=>location.href=ufvaiVoiceBase+(googleReady?'/live':'/key');
-document.getElementById('cardLocal').onclick=()=>location.href=ufvaiVoiceBase+'/local';
+document.getElementById('cardGoogle').onclick=()=>{try{localStorage.setItem('ufvai_voice_engine','google')}catch(e){} location.href=ufvaiVoiceBase+(googleReady?'/live':'/key');};
+document.getElementById('cardLocal').onclick=()=>{try{localStorage.setItem('ufvai_voice_engine','local')}catch(e){} location.href=ufvaiVoiceBase+'/local';};
 checkGoogle();
 </script>
 </body>
