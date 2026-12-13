@@ -3,11 +3,13 @@
  * servidor local do assistente (porta 8010), sem depender de APIs de nuvem.
  */
 (function () {
-  const VOICE_API = 'http://127.0.0.1:8010';
+  // Proxy same-origin: nunca falar com a porta 8010 direto (bloqueada no Colab).
+  const VOICE_API = '/voz';
   let mediaRecorder = null;
   let audioChunks = [];
   let recording = false;
   let audioPlayer = new Audio();
+  let voiceError = '';
 
   function getSessionId() {
     // A sessão ativa fica no estado interno do app (exposto para integrações)
@@ -18,11 +20,17 @@
   }
 
   async function checkVoiceServer() {
+    // v0.7.12-fix: usa o proxy same-origin /voz/* — é ele que dispara o
+    // auto-start do servidor no .deb e devolve a causa real da falha.
+    voiceError = '';
     try {
-      const r = await fetch(VOICE_API + '/api/status', { signal: AbortSignal.timeout(2000) });
+      const r = await fetch('/voz/api/status', { signal: AbortSignal.timeout(50000) });
       const d = await r.json();
-      return d.loaded;
+      if (!r.ok && d.error) voiceError = d.error;
+      if (d.log && !r.ok) voiceError += '\nLog: ' + d.log;
+      return !!d.loaded;
     } catch (e) {
+      voiceError = String(e);
       return false;
     }
   }
@@ -52,7 +60,9 @@
 
     const online = await checkVoiceServer();
     if (!online) {
-      alert('O servidor de voz (LFM3-Omni) não está respondendo na porta 8010.\n\nInicie-o com:\ncd agentes/lfm3-voz && python3 server.py');
+      alert('O servidor de voz ainda não está disponível.\n\n'
+        + (voiceError || 'Tente novamente em instantes.')
+        + '\n\nUse Ctrl+M para escolher entre Google Live e LFM3-Omni.');
       return;
     }
 
@@ -132,20 +142,21 @@
     const btn = document.getElementById('voice-mic-btn');
     if (btn) btn.addEventListener('click', toggleRecording);
 
-    // Conversa ao vivo (Gemini Live) — mesma origem via proxy /voz
-    const liveBtn = document.getElementById('voice-live-btn');
-    if (liveBtn) {
-      liveBtn.addEventListener('click', () => {
-        // Abre o seletor: usuário escolhe Google Live ou LFM local.
-        window.open('/voz/start', '_blank', 'width=880,height=920');
-      });
-    }
+    // Ctrl+M e o botão da topbar ABREM SEMPRE o seletor de motor:
+    // Google Live (baixa latência) ou LFM3-Omni (100% local).
+    // Depois da escolha, o ditado começa automaticamente — sem erro de porta.
+    const openVoicePicker = () => {
+      window.open('/voz/start', '_blank', 'width=880,height=920');
+    };
 
-    // Atalho: Ctrl+M para falar
+    const liveBtn = document.getElementById('voice-live-btn');
+    if (liveBtn) liveBtn.addEventListener('click', openVoicePicker);
+
     document.addEventListener('keydown', e => {
-      if (e.ctrlKey && e.key === 'm') {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey &&
+          (e.key === 'm' || e.key === 'M')) {
         e.preventDefault();
-        toggleRecording();
+        openVoicePicker();
       }
     });
   });
