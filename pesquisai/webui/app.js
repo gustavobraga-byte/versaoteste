@@ -4320,6 +4320,10 @@
   async function openSession(sid, opts) {
     if (!sid) return;
     const options = opts || {};
+    // v0.7.13 (14/12): o compartilhamento é SEMPRE da conversa aberta. Trocar
+    // de sessão invalida o catálogo em cache (senão a janela mostrava os itens
+    // da conversa anterior e o envio era recusado pelo servidor).
+    if (state.sessionId && state.sessionId !== sid) resetShareForSession();
     state.sessionId = sid;
     state.manualSwitch = Date.now();
     state.stream = {};
@@ -5363,20 +5367,19 @@
     if (!state.share || typeof state.share !== 'object' || !state.share.outputs) {
       state.share = {
         catalog: null,
+        catalogSid: '',        // v0.7.13 (14/12): sessão dona do catálogo em cache
         loading: false,
         outputs: new Set(),
         memories: new Set(),
         conversation: true,
         visibility: 'email',
         receiveFile: null,
-        // v0.7.13: escopo da conversa (pré-seleção) + filtro "ver tudo"
+        // v0.7.13 (14/12): catálogo TRAVADO — só o que esta conversa gerou
         scopedOutputs: [],
         scopedMemories: [],
         conversationStart: 0,
         conversationEnd: 0,
         conversationPaths: [],
-        showAllOutputs: false,
-        showAllMemories: false,
         busy: false,
         _genTimer: null,
         _genStarted: 0,
@@ -5384,6 +5387,19 @@
       };
     }
     return state.share;
+  }
+
+  /* v0.7.13 (14/12): descarta o catálogo/seleção ao trocar de conversa.
+     Fecha as janelas de compartilhamento abertas — o envio pertence à
+     conversa que estava aberta, não à que o usuário acabou de abrir. */
+  function resetShareForSession() {
+    const sh = state.share;
+    if (sh && sh.busy) return;   // não interrompe um envio em andamento
+    state.share = null;
+    ['#share-modal', '#share-loading-modal'].forEach((sel) => {
+      const modal = $(sel);
+      if (modal) modal.hidden = true;
+    });
   }
 
   async function copyTextValue(text) {
@@ -5399,11 +5415,25 @@
     }
   }
 
+  function invalidateShareCatalogIfOtherSession(sh) {
+    if (sh.catalog && sh.catalogSid !== state.sessionId) {
+      sh.catalog = null;
+      sh.catalogSid = '';
+      sh.outputs.clear();
+      sh.memories.clear();
+      sh.scopedOutputs = [];
+      sh.scopedMemories = [];
+      sh.conversationPaths = [];
+    }
+  }
+
   function openShare() {
     const sh = shareStateInit();
+    // v0.7.13 (14/12): nunca reutiliza o catálogo de outra conversa
+    invalidateShareCatalogIfOtherSession(sh);
     sh.conversation = true;
     // v0.7.13: cada abertura parte da pré-seleção do escopo da conversa
-    shareDefaultSelection(sh.catalog);
+    if (sh.catalog) shareDefaultSelection(sh.catalog);
     const modal = $('#share-modal');
     if (!modal) return;
     const result = $('#share-result');
@@ -5417,7 +5447,8 @@
 
   async function loadShareCatalog() {
     const sh = shareStateInit();
-    if (sh.catalog) {
+    invalidateShareCatalogIfOtherSession(sh);
+    if (sh.catalog && sh.catalogSid === state.sessionId) {
       renderShareLists();
       return;
     }
@@ -5425,13 +5456,27 @@
     sh.loading = true;
     const box = $('#share-out-list');
     if (box) box.textContent = t('share.loading');
+    const sid = state.sessionId;   // v0.7.13 (14/12): resposta presa à conversa
     try {
-      const q = state.sessionId ? `?sid=${encodeURIComponent(state.sessionId)}` : '';
-      sh.catalog = await apiGet(`/share/catalog${q}`);
-      shareScopedFromCatalog(sh.catalog);
-      shareDefaultSelection(sh.catalog);
+      const q = sid ? `?sid=${encodeURIComponent(sid)}` : '';
+      const cat = await apiGet(`/share/catalog${q}`);
+      if (state.sessionId !== sid) {
+        // o usuário trocou de conversa enquanto o catálogo carregava
+        sh.catalog = null;
+        sh.catalogSid = '';
+        sh.outputs.clear();
+        sh.memories.clear();
+        sh.scopedOutputs = [];
+        sh.scopedMemories = [];
+      } else {
+        sh.catalog = cat;
+        sh.catalogSid = sid;
+        shareScopedFromCatalog(cat);
+        shareDefaultSelection(cat);
+      }
     } catch (e) {
       sh.catalog = null;
+      sh.catalogSid = '';
       toast(`${t('share.failed')}: ${String((e && e.message) || e)}`, 'err');
     } finally {
       sh.loading = false;
@@ -5568,10 +5613,20 @@
 
   async function sendShare() {
     const sh = shareStateInit();
+    // v0.7.13 (14/12): trava final — o catálogo tem de ser o da conversa aberta
+    if (sh.catalog && sh.catalogSid !== state.sessionId) {
+      invalidateShareCatalogIfOtherSession(sh);
+      await loadShareCatalog();
+      toast(t('share.sessionChanged'), 'err');
+      return null;
+    }
     const cat = sh.catalog || {};
     const includeConversation = !!sh.conversation && !!(cat.conversation && cat.conversation.available);
-    const outputs = [...sh.outputs];
-    const memories = [...sh.memories];
+    // trava (14/12): nunca envia o que não é desta conversa, nem com estado velho
+    const scopeOut = new Set(sh.scopedOutputs || []);
+    const scopeMem = new Set(sh.scopedMemories || []);
+    const outputs = [...sh.outputs].filter((p) => scopeOut.has(p));
+    const memories = [...sh.memories].filter((p) => scopeMem.has(p));
     if (!includeConversation && !outputs.length && !memories.length) {
       toast(t('share.pickItems'), 'err');
       return null;
@@ -5803,11 +5858,12 @@
     });
   }
 
-  /* ── compartilhar: escopo da conversa + selecionar tudo (v0.7.13) ────
-     Pedido do autor: ao compartilhar, aparecerem as memórias e os outputs
-     DA CONVERSA (citados no texto/ferramentas, alterados por ferramentas e
-     notas gravadas pela memória nesta sessão), já pré-selecionados; a lista
-     completa fica atrás de "ver tudo". Botões selecionar tudo / limpar. */
+  /* ── compartilhar: escopo TRAVADO na conversa (v0.7.13, 14/12) ───────
+     Pedido do autor: "no compartilhamento só quero que as memórias e os
+     outputs compartilháveis sejam os que foram gerados na sessão". A lista
+     mostra SÓ o escopo da conversa (o servidor devolve apenas ele e recusa
+     item de fora no envio); não existe mais "ver tudo". Continuam os botões
+     selecionar tudo / limpar, a busca e os contadores. */
 
   function shareItemPath(p) {
     return String(p || '').replace(/\\/g, '/');
@@ -5825,10 +5881,9 @@
     const all = kind === 'outputs' ? (cat.outputs || []) : (cat.memories || []);
     const queryEl = kind === 'outputs' ? $('#share-out-q') : $('#share-mem-q');
     const q = (((queryEl || {}).value) || '').trim().toLowerCase();
-    const showAll = kind === 'outputs' ? !!sh.showAllOutputs : !!sh.showAllMemories;
     const scoped = new Set(kind === 'outputs' ? (sh.scopedOutputs || []) : (sh.scopedMemories || []));
     return all.filter((item) => {
-      if (!showAll && scoped.size && !scoped.has(shareItemPath(item.path))) return false;
+      if (!scoped.has(shareItemPath(item.path))) return false;
       if (q && !shareRowOf(item).includes(q)) return false;
       return true;
     });
@@ -5836,10 +5891,6 @@
 
   function shareSyncScopeBoxes() {
     const sh = shareStateInit();
-    const outCb = $('#share-showall-out');
-    const memCb = $('#share-showall-mem');
-    if (outCb) outCb.checked = !!sh.showAllOutputs;
-    if (memCb) memCb.checked = !!sh.showAllMemories;
     const outCount = $('#share-out-count');
     if (outCount) outCount.textContent = String((sh.outputs || new Set()).size);
     const memCount = $('#share-mem-count');
@@ -5882,25 +5933,9 @@
     const sh = shareStateInit();
     sh.outputs = new Set((sh.scopedOutputs || []).map(shareItemPath));
     sh.memories = new Set((sh.scopedMemories || []).map(shareItemPath));
-    sh.showAllOutputs = false;
-    sh.showAllMemories = false;
   }
 
   function bindShareScopeControls() {
-    const outAll = $('#share-showall-out');
-    if (outAll) {
-      outAll.addEventListener('change', () => {
-        shareStateInit().showAllOutputs = !!outAll.checked;
-        renderShareLists();
-      });
-    }
-    const memAll = $('#share-showall-mem');
-    if (memAll) {
-      memAll.addEventListener('change', () => {
-        shareStateInit().showAllMemories = !!memAll.checked;
-        renderShareLists();
-      });
-    }
     const bOutAll = $('#share-out-all');
     if (bOutAll) bOutAll.addEventListener('click', () => shareSelectKind('outputs', true));
     const bOutNone = $('#share-out-none');
@@ -7361,7 +7396,7 @@
     // 14/12 (sem bump) PARTE 6: identificador da build carregada. Se no
     // console `__ufvai.build` não existir, o navegador está rodando o
     // JavaScript ANTIGO (cache) — é a primeira coisa a conferir.
-    build: 'web53-tail-incremental-2026-12-14',
+    build: 'web54-scope-lock-2026-12-14',
     state,
     handleEvent,
     gatewayIsCurrent,

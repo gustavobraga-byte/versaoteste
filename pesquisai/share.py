@@ -392,13 +392,75 @@ def create_package(
     outputs: Iterable[str] | None = None,
     memories: Iterable[str] | None = None,
     note: str = "",
+    allowed_outputs: Iterable[str] | None = None,
+    allowed_memories: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Monta o pacote local e devolve o manifesto + caminhos."""
+    """Monta o pacote local e devolve o manifesto + caminhos.
+
+    ``allowed_outputs``/``allowed_memories`` (14/12): quando informados, são a
+    lista FECHADA do que esta conversa gerou — todo arquivo que entrar no
+    pacote (inclusive os expandidos de uma pasta) precisa estar nela, senão o
+    pacote é recusado. ``api_create`` passa sempre o escopo da sessão.
+    """
     root = root_dir()
     out_list = [str(item).strip() for item in (outputs or []) if str(item).strip()]
     mem_list = [str(item).strip() for item in (memories or []) if str(item).strip()]
     if not conversation and not out_list and not mem_list:
         raise ShareError("Selecione ao menos um item: conversa, outputs ou memórias.")
+
+    allow_out = None if allowed_outputs is None else {
+        str(item).replace("\\", "/").strip().lstrip("./")
+        for item in allowed_outputs if str(item).strip()
+    }
+    allow_mem = None if allowed_memories is None else {
+        str(item).replace("\\", "/").strip().lstrip("./")
+        for item in allowed_memories if str(item).strip()
+    }
+
+    def _refuse(what: str, offenders: list[str]) -> None:
+        sample = ", ".join(offenders[:4])
+        extra = f" e mais {len(offenders) - 4}" if len(offenders) > 4 else ""
+        raise ShareError(
+            f"{what} não foi gerado nesta conversa: {sample}{extra}. "
+            "Só itens desta sessão podem ser compartilhados."
+        )
+
+    # 1) planeja e VALIDA tudo antes de criar qualquer pasta: um item fora do
+    #    escopo não deixa pacote pela metade em backups/compartilhamentos.
+    planned_outputs: list[tuple[str, str]] = []
+    seen_paths: set[str] = set()
+    refused: list[str] = []
+    for rel in out_list:
+        for src, src_rel in _collect_outputs(rel):
+            if src_rel in seen_paths:
+                continue
+            if allow_out is not None and src_rel not in allow_out:
+                refused.append(src_rel)
+                continue
+            seen_paths.add(src_rel)
+            planned_outputs.append((src, src_rel))
+    if refused:
+        _refuse("Arquivo", sorted(refused))
+
+    planned_memories: list[tuple[str, str]] = []
+    refused_mem: list[str] = []
+    for rel in mem_list:
+        _check_memory_rel(rel)
+        src = _safe_join(root, rel)
+        if not os.path.isfile(src):
+            raise ShareError(f"Nota da memória não encontrada: {rel}")
+        if _is_keylike(src):
+            raise ShareError(f"Arquivo de chave não é compartilhado: {rel}")
+        src_rel = _rel(src, root)
+        if src_rel in seen_paths:
+            continue
+        if allow_mem is not None and src_rel not in allow_mem:
+            refused_mem.append(src_rel)
+            continue
+        seen_paths.add(src_rel)
+        planned_memories.append((src, src_rel))
+    if refused_mem:
+        _refuse("Nota da memória", sorted(refused_mem))
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     slug = f"compartilhado-{stamp}-{secrets.token_hex(2)}"
@@ -463,27 +525,12 @@ def create_package(
             "bytes": size,
         }
 
-    seen: set[str] = set()
-    for rel in out_list:
-        for src, src_rel in _collect_outputs(rel):
-            if src_rel in seen:
-                continue
-            seen.add(src_rel)
-            entry = _copy(src, f"outputs/{src_rel}")
-            entry["source"] = src_rel
-            items["outputs"].append(entry)
+    for src, src_rel in planned_outputs:
+        entry = _copy(src, f"outputs/{src_rel}")
+        entry["source"] = src_rel
+        items["outputs"].append(entry)
 
-    for rel in mem_list:
-        _check_memory_rel(rel)
-        src = _safe_join(root, rel)
-        if not os.path.isfile(src):
-            raise ShareError(f"Nota da memória não encontrada: {rel}")
-        if _is_keylike(src):
-            raise ShareError(f"Arquivo de chave não é compartilhado: {rel}")
-        src_rel = _rel(src, root)
-        if src_rel in seen:
-            continue
-        seen.add(src_rel)
+    for src, src_rel in planned_memories:
         entry = _copy(src, f"memoria/{src_rel[len('vault/'):]}")
         entry["source"] = src_rel
         entry["title"] = _title_of(src, _read_text(src, 40_000))
@@ -1027,8 +1074,29 @@ def _package_info(base: str) -> dict[str, Any]:
 _WRITE_TOOLS = frozenset({
     "write", "edit", "apply_patch", "notebookedit", "multiedit",
 })
+# Ferramentas de linha de comando: o COMANDO diz o que a sessão criou (14/12:
+# nesta instalação os outputs nascem por script — `bash`, heredoc Python, `cp`,
+# `zip` — e não por `write`/`edit`, por isso a sessão de 13–14/12 mostrava
+# 0 outputs no escopo mesmo tendo gerado o pacote inteiro).
+_SHELL_TOOLS = frozenset({
+    "shell", "bash", "sh", "zsh", "terminal", "run", "exec", "execute",
+})
+_SHELL_WRITE_HINT = re.compile(
+    r"(?:>>?[^>&=]|\btee\b|\bcp\b|\bmv\b|\binstall\b|\brsync\b|\bdd\b|"
+    r"\btruncate\b|\bsed\s+-i|\bpatch\b|\bunzip\b|\bzip\b|\btar\b|"
+    r"\btouch\b|\bmkdir\b|\bchmod\b|\bopen\s*\()",
+    re.I,
+)
+_SHELL_TOKEN = re.compile(r"""[A-Za-z0-9_.~/\-][^\s"'`|<>&;()\[\]{},*?]*""")
+_SHELL_QUOTED = re.compile(r"""(['"])((?:\\.|(?!\1).){1,400})\1""")
 _CONV_TEXT_LIMIT = 2_000_000   # teto de texto varrido por conversa
 _CONV_JSON_LIMIT = 200_000     # teto de JSON serializado por ferramenta
+# Janela de tolerância (s) entre o início da conversa e o `mtime` de um arquivo
+# criado por comando — cobre o relógio do arquivo anterior à 1ª mensagem.
+_SHELL_MTIME_SLACK = 300
+# Pastas da memória cujas notas contam como "notas do projeto" (o research/ e o
+# MOC do projeto que a conversa produziu). Diários e inbox ficam de fora.
+_PROJECT_NOTE_DIRS = frozenset({"research", "moc"})
 
 
 def _conv_scalar_paths(value: Any, out: list[str], depth: int = 0) -> None:
@@ -1066,13 +1134,49 @@ def _conv_tool_strings(tool: Mapping[str, Any]) -> list[str]:
     return strings
 
 
+def _shell_candidates(tool: Mapping[str, Any]) -> list[str]:
+    """Caminhos citados no COMANDO de uma ferramenta de linha de comando.
+
+    Só vale quando o comando tem indício de escrita (redirecionamento, `cp`,
+    `tee`, heredoc com `open(...)`, `zip`…): aí todos os caminhos do comando
+    são candidatos e o `mtime` decide se foram gerados nesta conversa. Sem
+    indício de escrita (ex.: `ls`, `find`, `grep`), nada é coletado — foi
+    assim que uma listagem derramou milhares de caminhos no histórico.
+    """
+    name = str(tool.get("name") or "").lower()
+    if name not in _SHELL_TOOLS:
+        return []
+    inp = tool.get("input")
+    command = inp.get("command") if isinstance(inp, Mapping) else None
+    if not isinstance(command, str) or not command.strip():
+        return []
+    if not _SHELL_WRITE_HINT.search(command):
+        return []
+    raw: list[str] = []
+    raw.extend(match.group(2) for match in _SHELL_QUOTED.finditer(command))
+    raw.extend(match.group(0) for match in _SHELL_TOKEN.finditer(command))
+    return raw
+
+
 def _conv_session_notes(sid: str) -> set[str]:
     """Notas da memória gravadas com o `session_id` desta conversa."""
     found: set[str] = set()
-    vault = os.path.join(root_dir(), "vault")
-    if not sid or not os.path.isdir(vault):
+    if not sid:
         return found
     pattern = re.compile(r'^session_id:\s*"?' + re.escape(sid) + r'"?\s*$', re.M)
+    for rel, text in _vault_notes():
+        if pattern.search(text):
+            found.add(rel)
+    return found
+
+
+def _vault_notes() -> list[tuple[str, str]]:
+    """``[(caminho relativo, texto)]`` das notas ``.md`` da Minha memória."""
+    root = root_dir()
+    vault = os.path.join(root, "vault")
+    found: list[tuple[str, str]] = []
+    if not os.path.isdir(vault):
+        return found
     for dirpath, dirnames, filenames in os.walk(vault):
         dirnames[:] = [
             d for d in dirnames
@@ -1084,16 +1188,99 @@ def _conv_session_notes(sid: str) -> set[str]:
             full = os.path.join(dirpath, filename)
             if os.path.islink(full):
                 continue
-            if pattern.search(_read_text(full, 12_000)):
-                found.add(_rel(full, root_dir()))
+            found.append((_rel(full, root), _read_text(full, 12_000)))
     return found
+
+
+def _conv_project_notes(slugs: set[str]) -> set[str]:
+    """Notas de pesquisa/MOC do PROJETO que a conversa produziu.
+
+    Pedido do autor (14/12): além das notas com o `session_id`, entram as notas
+    do projeto — o `research/` e o MOC que citam a pasta ``outputs-<slug>``
+    gerada nesta conversa (e qualquer nota com ``project: <slug>`` no
+    frontmatter). Diários e inbox ficam de fora.
+    """
+    found: set[str] = set()
+    if not slugs:
+        return found
+    project_re = re.compile(
+        r"^project:\s*\"?(" + "|".join(re.escape(s) for s in sorted(slugs)) + r")\"?\s*$",
+        re.M,
+    )
+    for rel, text in _vault_notes():
+        parts = rel.split("/")
+        if len(parts) < 3 or parts[0] != "vault":
+            continue
+        if parts[1] in EXCLUDED_VAULT_DIRS:
+            continue
+        in_project_dir = parts[1] in _PROJECT_NOTE_DIRS
+        if not in_project_dir and not project_re.search(text):
+            continue
+        if project_re.search(text) or any(
+            f"outputs-{slug}" in text or slug in parts[-1] for slug in slugs
+        ):
+            found.add(rel)
+    return found
+
+
+def _output_meta(rel: str) -> dict[str, Any] | None:
+    """Metadados de UM arquivo de ``outputs-*`` (para o catálogo travado)."""
+    root = root_dir()
+    text = str(rel or "").replace("\\", "/").strip()
+    if not text:
+        return None
+    full = _safe_join(root, text)
+    if os.path.islink(full) or not os.path.isfile(full):
+        return None
+    try:
+        size = os.path.getsize(full)
+        mtime = int(os.path.getmtime(full))
+    except OSError:
+        return None
+    return {
+        "path": _rel(full, root),
+        "name": os.path.basename(full),
+        "folder": text.split("/")[0],
+        "size": size,
+        "kind": "file",
+        "mtime": mtime,
+    }
+
+
+def _memory_meta(rel: str) -> dict[str, Any] | None:
+    """Metadados de UMA nota da Minha memória (para o catálogo travado)."""
+    root = root_dir()
+    text_rel = str(rel or "").replace("\\", "/").strip()
+    if not text_rel:
+        return None
+    full = _safe_join(root, text_rel)
+    if os.path.islink(full) or not os.path.isfile(full):
+        return None
+    text = _read_text(full, 40_000)
+    meta_type = re.search(r"^type:\s*([^\n]+)$", text, re.M)
+    updated = re.search(r"^updated:\s*([^\n]+)$", text, re.M)
+    try:
+        mtime = int(os.path.getmtime(full))
+    except OSError:
+        mtime = 0
+    body = re.sub(r"^---.*?^---\s*", "", text, flags=re.S | re.M)
+    return {
+        "path": _rel(full, root),
+        "title": _title_of(full, text),
+        "type": (meta_type.group(1).strip() if meta_type else
+                 os.path.basename(os.path.dirname(full))),
+        "updated": (updated.group(1).strip()[:10] if updated else
+                    datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%d")),
+        "preview": " ".join(body.split())[:200],
+        "mtime": mtime,
+    }
 
 
 def conversation_scope(
     sid: str,
     rows: list[dict[str, Any]],
-    outputs: list[dict[str, Any]],
-    memories: list[dict[str, Any]],
+    outputs: list[dict[str, Any]] | None = None,
+    memories: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Outputs/memórias DESTA conversa (critério estrito, por caminho).
 
@@ -1101,7 +1288,7 @@ def conversation_scope(
     não são desta conversa". Causas encontradas e removidas:
 
     1. **janela temporal** (tudo modificado durante a conversa, mesmo por
-       outra sessão) — removida;
+       outra sessão) — removida como critério isolado;
     2. **pasta inteira** (qualquer menção marcava a pasta `outputs-*` toda)
        — removida;
     3. **JSON de saída de ferramenta varrido como "menção"**: uma listagem
@@ -1115,14 +1302,24 @@ def conversation_scope(
     - arquivo **escrito/editado** por ferramenta de escrita nesta conversa
       (caminho exato, normalizado para relativo à raiz);
     - arquivo **citado por caminho relativo** no texto visível;
-    - nota de memória gravada com o ``session_id`` desta sessão.
+    - arquivo **criado por comando** nesta conversa: caminho no `input` de uma
+      ferramenta de linha de comando que tem indício de escrita (`cp`, `tee`,
+      `>`/`>>`, heredoc com `open(...)`, `zip`…) **e** `mtime` dentro da
+      conversa (14/12 — é assim que os outputs nascem nesta instalação);
+    - nota de memória gravada com o ``session_id`` desta sessão;
+    - nota de **pesquisa/MOC do projeto** que cita a pasta ``outputs-<slug>``
+      (pedido do autor, 14/12).
+
+    O resultado não depende do catálogo (que é truncado em ``MAX_LIST``): os
+    caminhos são conferidos no sistema de arquivos.
     """
     root = root_dir()
     texts: list[str] = []
     created_ms: list[int] = []
     write_paths: set[str] = set()
+    shell_raw: set[str] = set()
 
-    def _norm_candidate(value: str) -> str:
+    def _norm_candidate(value: str, allow_space: bool = False) -> str:
         """Normaliza um candidato a caminho para relativo à raiz (ou '')."""
         item = _conv_norm(value)
         if not item or "/" not in item:
@@ -1134,7 +1331,9 @@ def conversation_scope(
                 return ""
             return "" if rel.startswith("..") else rel
         # descarta prosa com espaços (ex.: saída de ferramenta inteira)
-        if " " in item or "\n" in item:
+        if not allow_space and (" " in item or "\n" in item):
+            return ""
+        if "\n" in item:
             return ""
         return item
 
@@ -1166,6 +1365,10 @@ def conversation_scope(
             if not isinstance(tool, Mapping):
                 continue
             write_paths.update(_write_paths_of(tool))
+            for cand in _shell_candidates(tool):
+                norm = _norm_candidate(cand, allow_space=True)
+                if norm:
+                    shell_raw.add(norm)
 
     # menção = caminho citado no TEXTO VISÍVEL (nunca no JSON de ferramenta)
     cited: set[str] = set()
@@ -1175,52 +1378,123 @@ def conversation_scope(
             if norm:
                 cited.add(norm)
 
-    session_notes = _conv_session_notes(sid)
-
-    def _rel_of(item: Mapping[str, Any]) -> str:
-        # list_* já devolvem o caminho relativo à raiz (ex.: "outputs-x/a.md")
-        path = str(item.get("path") or "").replace("\\", "/")
-        if not path:
-            return ""
-        return _rel(path, root) if os.path.isabs(path) else path
-
-    def _in_write(item: Mapping[str, Any]) -> bool:
-        return _rel_of(item) in write_paths
-
-    def _mentioned(item: Mapping[str, Any]) -> bool:
-        return _rel_of(item) in cited
-
-    scoped_outputs = [
-        _rel_of(item)
-        for item in outputs
-        if _in_write(item) or _mentioned(item)
-    ]
-    scoped_memories = [
-        _rel_of(item)
-        for item in memories
-        if _mentioned(item) or _rel_of(item) in session_notes
-    ]
     real_ms = [n for n in created_ms if n > 1_000_000_000_000]
+    start_ms = min(real_ms) if real_ms else 0
+    start_s = start_ms / 1000.0
+
+    end_s = max(real_ms) / 1000.0 if real_ms else 0.0
+
+    def _in_window(full: str) -> bool:
+        """Arquivo com `mtime` dentro desta conversa (± tolerância)."""
+        try:
+            mtime = os.path.getmtime(full)
+        except OSError:
+            return False
+        if start_s and mtime < start_s - _SHELL_MTIME_SLACK:
+            return False
+        if end_s and mtime > end_s + _SHELL_MTIME_SLACK:
+            return False
+        return True
+
+    # comando que escreve: só vale o arquivo que existe e cujo `mtime` cai
+    # dentro desta conversa (um `ls`/`find` não tem indício de escrita).
+    shell_paths: set[str] = set()
+    for rel in shell_raw:
+        if not rel.startswith("outputs-"):
+            continue
+        full = os.path.join(root, *rel.split("/"))
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        if not _in_window(full):
+            continue
+        shell_paths.add(rel)
+
+    # Projeto da conversa: uma pasta `outputs-<slug>` nomeada no texto visível
+    # ou no comando de uma ferramenta. DENTRO dela, entra o que foi escrito
+    # durante a conversa (`mtime`) — é assim que os entregáveis aparecem aqui,
+    # porque nascem de script (`snapshot.sh`, `gerar_pacote.sh`, `zip`), não de
+    # `write`/`edit`. Fora da pasta, vale só o caminho exato (escrita/citação).
+    def _folder_of(value: str) -> str:
+        text = _norm_candidate(value, allow_space=True) or _conv_norm(value)
+        for part in text.split("/"):
+            if re.fullmatch(r"outputs-[A-Za-z0-9._-]+", part):
+                return part
+        return ""
+
+    named_folders = {f for f in (_folder_of(t) for t in write_paths | cited | shell_raw) if f}
+    generated: set[str] = set()
+    for folder in named_folders:
+        base = os.path.join(root, folder)
+        if not os.path.isdir(base) or os.path.islink(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in EXCLUDED_OUTPUT_DIRS and not d.startswith(".")
+            ]
+            for filename in filenames:
+                if filename.startswith(".") or _is_keylike(filename):
+                    continue
+                full = os.path.join(dirpath, filename)
+                if os.path.islink(full) or not os.path.isfile(full):
+                    continue
+                if _in_window(full):
+                    generated.add(_rel(full, root))
+
+    touched = write_paths | cited | shell_paths
+
+    def _file_exists(rel: str) -> bool:
+        full = os.path.join(root, *rel.split("/"))
+        return os.path.isfile(full) and not os.path.islink(full)
+
+    scoped_outputs = sorted(
+        {p for p in touched if p.startswith("outputs-") and _file_exists(p)}
+        | {p for p in generated if _file_exists(p)}
+    )
+    scoped_memories = {
+        p for p in touched
+        if p.startswith("vault/") and _file_exists(p)
+        and len(p.split("/")) > 2 and p.split("/")[1] not in EXCLUDED_VAULT_DIRS
+    }
+
+    session_notes = _conv_session_notes(sid)
+    folders = {p.split("/")[0] for p in scoped_outputs}
+    slugs = {f[len("outputs-"):] for f in folders if f.startswith("outputs-")}
+    project_notes = _conv_project_notes(slugs)
+    scoped_memories |= {p for p in (session_notes | project_notes) if _file_exists(p)}
+
     return {
-        "scopedOutputs": [p for p in scoped_outputs if p],
-        "scopedMemories": [p for p in scoped_memories if p],
+        "scopedOutputs": scoped_outputs,
+        "scopedMemories": sorted(scoped_memories),
         "scope": {
-            "start": min(real_ms) if real_ms else 0,
+            "start": start_ms,
             "end": max(real_ms) if real_ms else 0,
+            # sem "pasta da conversa": a pasta NÃO é expandida (14/12)
             "folder": "",
-            "paths": sorted(write_paths | session_notes),
+            "paths": sorted(touched),
         },
         "debug": {
             "writePaths": sorted(write_paths),
+            "shellPaths": sorted(shell_paths),
+            "projectFolders": sorted(named_folders),
+            "generated": len(generated),
             "citedPaths": len(cited),
             "sessionNotes": sorted(session_notes),
+            "projectNotes": sorted(project_notes),
             "rows": len(rows or []),
         },
     }
 
+
 def api_catalog(sid: str = "") -> dict[str, Any]:
-    outputs = list_outputs()
-    memories = list_memories()
+    """Catálogo TRAVADO: só o que esta conversa gerou (14/12, pedido do autor).
+
+    ``outputs``/``memories`` devolvem exatamente o escopo (as mesmas listas de
+    ``scopedOutputs``/``scopedMemories``), com metadados lidos do disco — não
+    mais o catálogo global truncado em ``MAX_LIST``. Sem ``sid`` (ou com a
+    sessão já fora do motor) as listas vêm vazias: nada de outra conversa
+    aparece para ser compartilhado.
+    """
     conversation: dict[str, Any] = {"available": False, "sid": "", "title": "", "messages": 0}
     scoped_outputs: list[str] = []
     scoped_memories: list[str] = []
@@ -1238,12 +1512,15 @@ def api_catalog(sid: str = "") -> dict[str, Any]:
                 "messages": len(rows),
             }
             if rows:
-                found = conversation_scope(sid, rows, outputs, memories)
+                found = conversation_scope(sid, rows)
                 scoped_outputs = found["scopedOutputs"]
                 scoped_memories = found["scopedMemories"]
                 scope = found["scope"]
         except Exception:  # noqa: BLE001 — catálogo não depende da conversa
             conversation = {"available": False, "sid": sid, "title": "", "messages": 0}
+            scoped_outputs, scoped_memories = [], []
+    outputs = [row for row in (_output_meta(p) for p in scoped_outputs) if row]
+    memories = [row for row in (_memory_meta(p) for p in scoped_memories) if row]
     return {
         "ok": True,
         "root": root_dir(),
@@ -1253,7 +1530,9 @@ def api_catalog(sid: str = "") -> dict[str, Any]:
         "scopedOutputs": scoped_outputs,
         "scopedMemories": scoped_memories,
         "scope": scope,
+        "locked": True,
     }
+
 
 
 
@@ -1297,6 +1576,33 @@ def _rewrite_package_readme(
                 zf.write(full, os.path.relpath(full, base).replace(os.sep, "/"))
 
 
+def scope_allowed(sid: str) -> tuple[set[str], set[str]]:
+    """Lista FECHADA do que esta conversa gerou: (outputs, memórias).
+
+    É a mesma conta do catálogo (``conversation_scope``), sem o teto do
+    catálogo. Sem sessão, ou com a sessão já fora do motor, recusa: sem
+    histórico não há como provar o que foi gerado aqui.
+    """
+    if not sid:
+        raise ShareError(
+            "Não há sessão aberta: só é possível compartilhar o que foi gerado "
+            "nesta conversa."
+        )
+    from . import webapi
+
+    row = webapi.session(sid) or {}
+    if not row:
+        raise ShareError(
+            "Esta conversa não está mais disponível no motor; não é possível "
+            "confirmar o que ela gerou, então nada é compartilhado."
+        )
+    rows = webapi.messages(sid, limit=2_000)
+    if not rows:
+        raise ShareError("Esta conversa não tem mensagens para conferir o escopo.")
+    found = conversation_scope(sid, rows)
+    return set(found["scopedOutputs"]), set(found["scopedMemories"])
+
+
 def api_create(body: Mapping[str, Any] | None) -> dict[str, Any]:
     data = body if isinstance(body, Mapping) else {}
     visibility = str(data.get("visibility") or "").strip()
@@ -1323,12 +1629,19 @@ def api_create(body: Mapping[str, Any] | None) -> dict[str, Any]:
             "Confirme que o link se tornará público antes de compartilhar."
         )
 
+    sid = str(data.get("sid") or "").strip()
+    # trava (14/12): só entra no pacote o que ESTA conversa gerou. A lista é
+    # fechada e calculada antes de montar a pasta — sem sessão (ou com a sessão
+    # fora do motor) nada é compartilhado.
+    _scope_out, _scope_mem = scope_allowed(sid)
     created = create_package(
-        sid=str(data.get("sid") or "").strip(),
+        sid=sid,
         conversation=bool(data.get("conversation")),
         outputs=data.get("outputs") or [],
         memories=data.get("memories") or [],
         note=str(data.get("note") or ""),
+        allowed_outputs=_scope_out,
+        allowed_memories=_scope_mem,
     )
     warnings = list(created["warnings"])
     share = drive_share(created["path"], visibility, emails)

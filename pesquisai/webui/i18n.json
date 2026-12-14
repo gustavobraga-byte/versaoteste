@@ -271,13 +271,12 @@
       "share.genLink": "Gerando o link de acesso…",
       "share.genElapsed": "{s} s",
       "share.genSlow": "A sincronização do Drive pode levar alguns segundos…",
-      "share.scopeNote": "Pré-selecionados: arquivos citados, escritos por ferramentas ou notas gravadas nesta conversa (nada por data).",
+      "share.scopeNote": "Só aparecem as memórias e os outputs GERADOS nesta conversa (citados, escritos por ferramenta ou criados por comando). Item de outra sessão não é compartilhado.",
       "share.scopedTag": "desta conversa",
       "share.selectAll": "Selecionar tudo",
       "share.clear": "Limpar",
-      "share.showAll": "Ver tudo",
       "share.selected": "selecionados",
-      "share.emptyScoped": "Nenhum item ligado a esta conversa. Marque “Ver tudo” para escolher.",
+      "share.emptyScoped": "Nenhum output ou memória foi gerado nesta conversa — não há o que compartilhar além da conversa.",
       "share.messageLabel": "Mensagem para o destinatário (copie e envie)",
       "share.copyMessage": "Copiar mensagem",
       "share.messageHint": "No envio por e-mail, esta mensagem vai no corpo do convite do Drive, com o link real do pacote.",
@@ -396,7 +395,8 @@
       "model.byProvider": "Filtrar por provedor",
       "model.incompatible": "incompatível",
       "model.incompatibleTip": "Janela de {k} — abaixo do mínimo de {min}k exigido pelo UFVAI",
-      "model.none": "nenhum modelo encontrado"
+      "model.none": "nenhum modelo encontrado",
+      "share.sessionChanged": "A conversa mudou — recarreguei a lista desta conversa. Confira os itens antes de enviar."
     },
     "en": {
       "app.title": "UFVAI · Web",
@@ -667,13 +667,12 @@
       "share.genLink": "Generating the access link…",
       "share.genElapsed": "{s} s",
       "share.genSlow": "Drive sync may take a few seconds…",
-      "share.scopeNote": "Pre-selected: items quoted, written or saved in this conversation. Uncheck whatever you don't want to send.",
+      "share.scopeNote": "Only the memories and outputs GENERATED in this conversation are listed (quoted, written by a tool or created by a command). Items from another session are not shared.",
       "share.scopedTag": "from this conversation",
       "share.selectAll": "Select all",
       "share.clear": "Clear",
-      "share.showAll": "Show all",
       "share.selected": "selected",
-      "share.emptyScoped": "No items linked to this conversation. Check “Show all” to choose.",
+      "share.emptyScoped": "No output or memory was generated in this conversation — there is nothing to share besides the conversation.",
       "share.messageLabel": "Message for the recipient (copy and send)",
       "share.copyMessage": "Copy message",
       "share.messageHint": "For email sharing, this message goes in the body of the Drive invite, with the real package link.",
@@ -792,7 +791,8 @@
       "model.byProvider": "Filter by provider",
       "model.incompatible": "incompatible",
       "model.incompatibleTip": "{k} context — below the {min}k minimum required by UFVAI",
-      "model.none": "no model found"
+      "model.none": "no model found",
+      "share.sessionChanged": "The conversation changed — I reloaded this conversation’s list. Check the items before sending."
     },
     "es": {
       "app.title": "UFVAI · Web",
@@ -1063,13 +1063,12 @@
       "share.genLink": "Generando el enlace de acceso…",
       "share.genElapsed": "{s} s",
       "share.genSlow": "La sincronización de Drive puede tardar unos segundos…",
-      "share.scopeNote": "Preseleccionados: elementos citados, escritos o guardados en esta conversación. Desmarque lo que no quiera enviar.",
+      "share.scopeNote": "Solo aparecen las memorias y los outputs GENERADOS en esta conversación (citados, escritos por herramienta o creados por comando). Un elemento de otra sesión no se comparte.",
       "share.scopedTag": "de esta conversación",
       "share.selectAll": "Seleccionar todo",
       "share.clear": "Limpiar",
-      "share.showAll": "Ver todo",
       "share.selected": "seleccionados",
-      "share.emptyScoped": "Ningún elemento vinculado a esta conversación. Marque «Ver todo» para elegir.",
+      "share.emptyScoped": "No se generó ningún output ni memoria en esta conversación: no hay nada que compartir además de la conversación.",
       "share.messageLabel": "Mensaje para el destinatario (copie y envíe)",
       "share.copyMessage": "Copiar mensaje",
       "share.messageHint": "Al compartir por correo, este mensaje va en el cuerpo de la invitación de Drive, con el enlace real del paquete.",
@@ -1188,7 +1187,8 @@
       "model.byProvider": "Filtrar por proveedor",
       "model.incompatible": "incompatible",
       "model.incompatibleTip": "Ventana de {k} — por debajo del mínimo de {min}k exigido por UFVAI",
-      "model.none": "ningún modelo encontrado"
+      "model.none": "ningún modelo encontrado",
+      "share.sessionChanged": "La conversación cambió — recargué la lista de esta conversación. Revisa los elementos antes de enviar."
     },
     "fr": {
       "app.title": "UFVAI · Web",
@@ -1459,13 +1459,12 @@
       "share.genLink": "Génération du lien d’accès…",
       "share.genElapsed": "{s} s",
       "share.genSlow": "La synchronisation Drive peut prendre quelques secondes…",
-      "share.scopeNote": "Pré-sélectionnés : éléments cités, écrits ou enregistrés dans cette conversation. Décochez ce que vous ne voulez pas envoyer.",
+      "share.scopeNote": "Seules les mémoires et les sorties GÉNÉRÉES dans cette conversation sont listées (citées, écrites par un outil ou créées par une commande). Un élément d’une autre session n’est pas partagé.",
       "share.scopedTag": "de cette conversation",
       "share.selectAll": "Tout sélectionner",
       "share.clear": "Effacer",
-      "share.showAll": "Tout afficher",
       "share.selected": "sélectionnés",
-      "share.emptyScoped": "Aucun élément lié à cette conversation. Cochez « Tout afficher » pour choisir.",
+      "share.emptyScoped": "Aucune sortie ni mémoire n’a été générée dans cette conversation — il n’y a rien à partager en plus de la conversation.",
       "share.messageLabel": "Message au destinataire (copiez et envoyez)",
       "share.copyMessage": "Copier le message",
       "share.messageHint": "Pour le partage par e-mail, ce message part dans le corps de l’invitation Drive, avec le vrai lien du paquet.",
@@ -1584,7 +1583,8 @@
       "model.byProvider": "Filtrer par fournisseur",
       "model.incompatible": "incompatible",
       "model.incompatibleTip": "Fenêtre de {k} — en dessous du minimum de {min}k requis par UFVAI",
-      "model.none": "aucun modèle trouvé"
+      "model.none": "aucun modèle trouvé",
+      "share.sessionChanged": "La conversation a changé — j’ai rechargé la liste de cette conversation. Vérifiez les éléments avant d’envoyer."
     },
     "zh": {
       "app.title": "UFVAI · Web",
@@ -1855,13 +1855,12 @@
       "share.genLink": "正在生成访问链接…",
       "share.genElapsed": "{s} 秒",
       "share.genSlow": "Drive 同步可能需要几秒钟…",
-      "share.scopeNote": "已预选：此对话中引用、写入或保存的项目。取消勾选不想发送的项目。",
+      "share.scopeNote": "仅列出本对话中生成（被引用、由工具写入或由命令创建）的记忆和输出。其他会话的项目不会被共享。",
       "share.scopedTag": "来自此对话",
       "share.selectAll": "全选",
       "share.clear": "清除",
-      "share.showAll": "显示全部",
       "share.selected": "已选",
-      "share.emptyScoped": "没有与此对话关联的项目。勾选“显示全部”进行选择。",
+      "share.emptyScoped": "本对话未生成任何输出或记忆——除对话本身外没有可共享的内容。",
       "share.messageLabel": "给接收者的留言（请复制后发送）",
       "share.copyMessage": "复制留言",
       "share.messageHint": "通过电子邮件分享时，此留言会随 Drive 邀请发送，其中包含包的真实链接。",
@@ -1980,7 +1979,8 @@
       "model.byProvider": "按提供商筛选",
       "model.incompatible": "不兼容",
       "model.incompatibleTip": "上下文 {k} — 低于 UFVAI 要求的最小值 {min}k",
-      "model.none": "未找到模型"
+      "model.none": "未找到模型",
+      "share.sessionChanged": "会话已更改——已重新加载本会话的列表。发送前请确认项目。"
     }
   }
 }

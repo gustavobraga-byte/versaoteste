@@ -188,7 +188,7 @@ def test_api_create_exige_escolha_de_visibilidade(root, monkeypatch):
         })
 
 
-def test_api_create_link_publico_e_por_email(root, monkeypatch):
+def test_api_create_link_publico_e_por_email(root, monkeypatch, scoped_session):
     def fake_share(rel, visibility, emails=None):
         return {
             "ok": True, "folderId": "F1",
@@ -201,6 +201,7 @@ def test_api_create_link_publico_e_por_email(root, monkeypatch):
     monkeypatch.setattr(share, "drive_account", lambda: "")
 
     anyone = share.api_create({
+        "sid": scoped_session,
         "outputs": ["outputs-x/a.md"], "visibility": "anyone", "confirmPublic": True,
     })
     assert anyone["share"]["visibility"] == "anyone"
@@ -211,6 +212,7 @@ def test_api_create_link_publico_e_por_email(root, monkeypatch):
     assert side["visibility"] == "anyone"
 
     by_email = share.api_create({
+        "sid": scoped_session,
         "outputs": ["outputs-x/a.md"], "visibility": "email",
         "emails": ["destinatario@ufv.br"],
     })
@@ -240,6 +242,16 @@ def _rows_scoped():
          "tools": [{"name": "write", "status": "completed",
                     "input": {"filePath": "outputs-x/sub/b.txt"}, "output": "ok"}]},
     ]
+
+
+@pytest.fixture()
+def scoped_session(monkeypatch):
+    """Sessão falsa cujo escopo é o de ``_rows_scoped`` (sem motor real)."""
+    from pesquisai import webapi
+
+    monkeypatch.setattr(webapi, "session", lambda sid: {"title": "T"} if sid else {})
+    monkeypatch.setattr(webapi, "messages", lambda sid, limit=2000: _rows_scoped())
+    return "ses_escopo"
 
 
 def test_escopo_da_conversa_marca_mencionados_escritos_e_pasta(root):
@@ -279,7 +291,7 @@ def test_api_catalog_traz_o_escopo_da_sessao(root, monkeypatch):
     assert cat["scope"]["folder"] == ""
 
 
-def test_leia_me_regenerado_traz_o_link_real(root, monkeypatch):
+def test_leia_me_regenerado_traz_o_link_real(root, monkeypatch, scoped_session):
     marker = {"zipUrl": "https://drive.google.com/file/d/ZREAL/view",
               "folderUrl": "https://drive.google.com/drive/folders/FREAL"}
 
@@ -291,6 +303,7 @@ def test_leia_me_regenerado_traz_o_link_real(root, monkeypatch):
     monkeypatch.setattr(share, "drive_share", fake_share)
     monkeypatch.setattr(share, "drive_account", lambda: "")
     out = share.api_create({
+        "sid": scoped_session,
         "outputs": ["outputs-x/a.md"], "visibility": "anyone", "confirmPublic": True,
         "note": "leia com atenção",
     })
@@ -342,3 +355,111 @@ def test_pacotes_ficam_dentro_de_backups_e_legado_continua_visivel(root, monkeyp
     # recebimento também cai dentro de backups/
     result = share.import_package(str(root / created["path"] / "pacote.zip"))
     assert result["imported"]["outputs"][0].startswith("backups/recebidos/")
+
+
+# ── trava de escopo (14/12): só o que ESTA conversa gerou ──────────────────
+
+
+def _row(tool_name, tool_input, when_ms):
+    return {"role": "assistant", "text": "", "created": when_ms,
+            "tools": [{"name": tool_name, "status": "completed",
+                       "input": tool_input, "output": "ok"}]}
+
+
+def test_escopo_pega_arquivo_criado_por_comando(root):
+    """Outputs nascem por script nesta instalação: `cp`/heredoc contam, `ls` não."""
+    import time as _time
+
+    now_ms = int(_time.time() * 1000)
+    (root / "outputs-x" / "sub" / "novo.txt").write_text("novo\n", encoding="utf-8")
+    rows = [
+        _row("shell", {"command": "cp outputs-x/a.md outputs-x/sub/novo.txt"}, now_ms),
+        _row("shell", {"command": "ls -la outputs-x"}, now_ms),
+        _row("shell", {"command": "find outputs-y -type f > /tmp/lista.txt"}, now_ms),
+    ]
+    found = share.conversation_scope("ses_shell", rows)
+    scoped = set(found["scopedOutputs"])
+    assert "outputs-x/sub/novo.txt" in scoped      # `cp` (comando que escreve)
+    assert "outputs-x/a.md" in scoped              # origem do `cp`
+    assert "outputs-y/d.txt" not in scoped         # só listado (`find`), sem escrita
+
+
+def test_escopo_ignora_arquivo_antigo_citado_em_comando(root):
+    """Comando que escreve não arrasta arquivo de outra sessão: o `mtime` decide."""
+    import os as _os
+    import time as _time
+
+    old = root / "outputs-x" / "velho.txt"
+    old.write_text("antes\n", encoding="utf-8")
+    _os.utime(old, (1_600_000_000, 1_600_000_000))
+    rows = [_row("shell", {"command": "cp outputs-x/velho.txt /tmp/copia.txt"},
+                 int(_time.time() * 1000))]
+    found = share.conversation_scope("ses_novo", rows)
+    assert "outputs-x/velho.txt" not in set(found["scopedOutputs"])
+
+
+def test_escopo_inclui_nota_de_pesquisa_do_projeto(root):
+    """Pesquisa/MOC do projeto entram; diário e inbox não (pedido do autor)."""
+    (root / "vault" / "research" / "proj.md").write_text(
+        "---\ntype: research\n---\n\n# Projeto\n\nevidence_refs: outputs-x\n",
+        encoding="utf-8",
+    )
+    (root / "vault" / "daily").mkdir(parents=True, exist_ok=True)
+    (root / "vault" / "daily" / "2026-12-14.md").write_text(
+        "---\ntype: daily\n---\n\noutputs-x citado aqui\n", encoding="utf-8",
+    )
+    found = share.conversation_scope("ses_proj", _rows_scoped())
+    memories = set(found["scopedMemories"])
+    assert "vault/research/proj.md" in memories
+    assert "vault/daily/2026-12-14.md" not in memories
+
+
+def test_api_catalog_travado_so_devolve_o_escopo(root, monkeypatch):
+    """Catálogo = escopo (nada de catálogo global atrás de "ver tudo")."""
+    from pesquisai import webapi
+
+    (root / "outputs-y").mkdir(parents=True)
+    (root / "outputs-y" / "alheio.md").write_text("de outra sessão\n", encoding="utf-8")
+    monkeypatch.setattr(webapi, "session", lambda sid: {"title": "T"})
+    monkeypatch.setattr(webapi, "messages", lambda sid, limit=2000: _rows_scoped())
+    cat = share.api_catalog("ses_escopo")
+    assert cat["locked"] is True
+    paths = [row["path"] for row in cat["outputs"]]
+    assert paths == ["outputs-x/a.md", "outputs-x/sub/b.txt"]
+    assert "outputs-y/alheio.md" not in paths
+    assert all(row["path"].startswith("vault/") for row in cat["memories"])
+
+
+def test_api_create_recusa_item_fora_do_escopo(root, monkeypatch, scoped_session):
+    monkeypatch.setattr(share, "drive_share", lambda rel, v, e=None: {
+        "ok": True, "folderId": "F", "folderUrl": "https://drive.google.com/drive/folders/F",
+        "zipId": "Z", "zipUrl": "https://drive.google.com/file/d/Z/view", "applied": [v],
+    })
+    monkeypatch.setattr(share, "drive_account", lambda: "")
+    (root / "outputs-y").mkdir(parents=True)
+    (root / "outputs-y" / "alheio.md").write_text("de outra sessão\n", encoding="utf-8")
+
+    # arquivo de outra conversa: recusado antes de montar a pasta
+    with pytest.raises(share.ShareError, match="não foi gerado nesta conversa"):
+        share.api_create({
+            "sid": scoped_session, "outputs": ["outputs-y/alheio.md"],
+            "visibility": "email", "emails": ["a@ufv.br"],
+        })
+    # pasta inteira: a expansão traria o arquivo alheio → recusada
+    with pytest.raises(share.ShareError, match="não foi gerado nesta conversa"):
+        share.api_create({
+            "sid": scoped_session, "outputs": ["outputs-y"],
+            "visibility": "email", "emails": ["a@ufv.br"],
+        })
+    # sem sessão não há como provar o escopo
+    with pytest.raises(share.ShareError, match="sessão aberta"):
+        share.api_create({
+            "outputs": ["outputs-x/a.md"],
+            "visibility": "email", "emails": ["a@ufv.br"],
+        })
+    # o que é da conversa continua passando
+    ok = share.api_create({
+        "sid": scoped_session, "outputs": ["outputs-x/a.md"],
+        "visibility": "email", "emails": ["a@ufv.br"],
+    })
+    assert ok["ok"] is True

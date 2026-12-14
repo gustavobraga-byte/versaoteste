@@ -44,10 +44,14 @@ const POLICY_AUTO = {
   limits: { maxChain: 8 },
 };
 const CATALOG = {
-  ok: true, root: '/x',
+  ok: true, root: '/x', locked: true,
   conversation: { available: true, sid: 'ses_1', title: 'Sessão teste', messages: 3 },
   outputs: [{ path: 'outputs-x/a.md', name: 'a.md', folder: 'outputs-x', size: 1234, kind: 'file' }],
   memories: [{ path: 'vault/research/x.md', title: 'Nota X', type: 'research', updated: '2026-12-10', preview: 'prévia da nota' }],
+  // 14/12: o servidor devolve APENAS o escopo; o catálogo global não existe mais
+  scopedOutputs: ['outputs-x/a.md'],
+  scopedMemories: ['vault/research/x.md'],
+  scope: { start: 1, end: 2, folder: '', paths: [] },
 };
 const sent = [];
 const fetchMock = async (url, opts = {}) => {
@@ -252,24 +256,24 @@ const revokePost = sent.find((s) => s.route === 'revoke');
 check('POST /share/revoke com o caminho', !!revokePost && revokePost.body.path === 'backups/compartilhamentos/s1');
 
 
-/* ---- escopo da conversa + selecionar tudo (v0.7.13) ----------------------- */
-console.log('\n[6] escopo da conversa: pré-seleção, selecionar tudo, ver tudo');
+/* ---- escopo TRAVADO na conversa (14/12) ---------------------------------- */
+console.log('\n[6] escopo travado: só o que esta conversa gerou');
 {
   const sh = api.shareStateInit();
+  // o servidor já devolve apenas o escopo; o catálogo global nem chega aqui
   sh.catalog = {
     ok: true,
+    locked: true,
     conversation: { available: true, sid: 'ses_1', title: 'Sessão teste', messages: 3 },
     outputs: [
       { path: 'outputs-x/a.md', name: 'a.md', folder: 'outputs-x', size: 10 },
-      { path: 'outputs-y/z.md', name: 'z.md', folder: 'outputs-y', size: 20 },
     ],
     memories: [
       { path: 'vault/research/x.md', title: 'Nota X', type: 'research', updated: '2026-12-10', preview: 'p' },
-      { path: 'vault/research/old.md', title: 'Nota antiga', type: 'research', updated: '2026-01-01', preview: 'q' },
     ],
     scopedOutputs: ['outputs-x/a.md'],
     scopedMemories: ['vault/research/x.md'],
-    scope: { start: 1, end: 2, folder: 'outputs-x', paths: [] },
+    scope: { start: 1, end: 2, folder: '', paths: [] },
   };
   api.shareScopedFromCatalog(sh.catalog);
   api.shareDefaultSelection(sh.catalog);
@@ -277,8 +281,9 @@ console.log('\n[6] escopo da conversa: pré-seleção, selecionar tudo, ver tudo
 
   const outList = doc.querySelector('#share-out-list');
   const memList = doc.querySelector('#share-mem-list');
-  check('só o output da conversa aparece (escopo)', outList.textContent.includes('a.md') && !outList.textContent.includes('z.md'));
-  check('só a memória da conversa aparece (escopo)', memList.textContent.includes('Nota X') && !memList.textContent.includes('Nota antiga'));
+  check('não existe mais "ver tudo"', !doc.querySelector('#share-showall-out') && !doc.querySelector('#share-showall-mem'));
+  check('lista de outputs = escopo', outList.textContent.includes('a.md'));
+  check('lista de memórias = escopo', memList.textContent.includes('Nota X'));
   check('pré-seleção marca o output da conversa', sh.outputs.has('outputs-x/a.md') && sh.outputs.size === 1);
   check('pré-seleção marca a memória da conversa', sh.memories.has('vault/research/x.md') && sh.memories.size === 1);
   const outCb = outList.querySelector('input[type="checkbox"]');
@@ -286,22 +291,32 @@ console.log('\n[6] escopo da conversa: pré-seleção, selecionar tudo, ver tudo
   check('etiqueta "desta conversa" visível', outList.textContent.includes('desta conversa') || outList.textContent.includes('from this conversation'));
   check('contador de selecionados = 1', doc.querySelector('#share-out-count').textContent === '1');
 
-  // ver tudo revela o restante
-  const showAll = doc.querySelector('#share-showall-out');
-  showAll.checked = true;
-  showAll.dispatchEvent(new win.Event('change', { bubbles: true }));
-  check('"ver tudo" mostra o output fora do escopo', doc.querySelector('#share-out-list').textContent.includes('z.md'));
+  // item que não é da conversa, se aparecesse no catálogo, é filtrado
+  sh.catalog.outputs.push({ path: 'outputs-y/z.md', name: 'z.md', folder: 'outputs-y', size: 20 });
+  api.renderShareLists();
+  check('output de outra sessão não aparece', !doc.querySelector('#share-out-list').textContent.includes('z.md'));
 
-  // selecionar tudo marca tudo que está visível
+  // selecionar tudo marca só o que está visível (escopo)
   doc.querySelector('#share-out-all').click();
-  check('selecionar tudo marca os visíveis', sh.outputs.has('outputs-x/a.md') && sh.outputs.has('outputs-y/z.md'));
-  check('contador atualiza para 2', doc.querySelector('#share-out-count').textContent === '2');
-
-  // limpar esvazia
+  check('selecionar tudo marca só o escopo', sh.outputs.size === 1 && sh.outputs.has('outputs-x/a.md'));
   doc.querySelector('#share-out-none').click();
   check('limpar esvazia a seleção', sh.outputs.size === 0);
   doc.querySelector('#share-mem-all').click();
-  check('selecionar tudo (memórias) marca as visíveis', sh.memories.has('vault/research/x.md'));
+  check('selecionar tudo (memórias) marca o escopo', sh.memories.has('vault/research/x.md'));
+
+  // escopo vazio: aviso no lugar da lista
+  sh.catalog = {
+    ok: true, locked: true,
+    conversation: { available: true, sid: 'ses_1', title: 'Sessão teste', messages: 1 },
+    outputs: [], memories: [], scopedOutputs: [], scopedMemories: [],
+    scope: { start: 0, end: 0, folder: '', paths: [] },
+  };
+  api.shareScopedFromCatalog(sh.catalog);
+  api.shareDefaultSelection(sh.catalog);
+  api.renderShareLists();
+  check('escopo vazio avisa que nada foi gerado',
+    doc.querySelector('#share-out-list').textContent.length > 10
+    && !doc.querySelector('#share-out-list').querySelector('input[type="checkbox"]'));
 
   // resultado: mensagem com o link real
   api.renderShareResult({
