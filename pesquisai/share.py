@@ -8,7 +8,8 @@ compartilhar ou explicar que o link se tornará público e qualquer pessoa com
 o link".
 
 Envio:
-1. monta um pacote em ``compartilhamentos/<slug>/`` com ``manifest.json``,
+1. monta um pacote em ``backups/compartilhamentos/<slug>/`` (pedido do autor,
+   14/12) com ``manifest.json``,
    ``conversa/conversa.md``, ``outputs/…``, ``memoria/…``, ``LEIA-ME.txt`` e
    ``pacote.zip``;
 2. aplica a permissão no Drive (``anyone`` com o link, ou ``user`` por e-mail)
@@ -17,7 +18,7 @@ Envio:
 Recebimento:
 1. o outro usuário cola o link do ``pacote.zip`` (ou sobe o arquivo);
 2. o pacote é baixado, validado contra o manifesto (caminhos, tamanhos,
-   sha256) e importado em ``recebidos/<slug>/`` e em
+   sha256) e importado em ``backups/recebidos/<slug>/`` e em
    ``vault/inbox/recebido-<slug>/`` — nunca sobrescreve nada existente.
 
 Segurança: só entram caminhos sob ``outputs-*`` e ``vault/`` (com exclusões);
@@ -43,6 +44,13 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 FORMAT = "ufvai-share/1"
+# 14/12 (sem bump): pacotes enviados e recebidos ficam dentro de `backups/`
+# (pedido do autor) — nada solto na raiz do PesquisAI. O caminho ANTIGO
+# (`compartilhamentos/` na raiz) continua legível em api_list/api_revoke.
+BACKUPS_DIRNAME = "backups"
+SHARES_DIRNAME = "compartilhamentos"
+RECEIVED_DIRNAME = "recebidos"
+LEGACY_SHARES_DIRNAME = "compartilhamentos"
 
 MAX_FILE_BYTES = 50 * 1024 * 1024          # 50 MB por arquivo
 MAX_TOTAL_BYTES = 300 * 1024 * 1024        # 300 MB descompactados
@@ -108,6 +116,21 @@ def _safe_join(base: str, rel: str) -> str:
     if os.path.islink(full):
         raise ShareError("Atalhos (links simbólicos) não são compartilhados.")
     return full
+
+
+def shares_dir() -> str:
+    """Pasta dos pacotes enviados: ``backups/compartilhamentos``."""
+    return os.path.join(root_dir(), BACKUPS_DIRNAME, SHARES_DIRNAME)
+
+
+def received_dir() -> str:
+    """Pasta dos pacotes recebidos: ``backups/recebidos``."""
+    return os.path.join(root_dir(), BACKUPS_DIRNAME, RECEIVED_DIRNAME)
+
+
+def _shares_base(rel: str) -> str:
+    """Base (absoluta) de um caminho de pacote, novo ou legado."""
+    return os.path.join(root_dir(), *rel.replace("\\", "/").split("/"))
 
 
 def _check_output_rel(rel: str) -> str:
@@ -379,7 +402,7 @@ def create_package(
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     slug = f"compartilhado-{stamp}-{secrets.token_hex(2)}"
-    base = os.path.join(root, "compartilhamentos", slug)
+    base = os.path.join(shares_dir(), slug)
     os.makedirs(base, exist_ok=True)
 
     items: dict[str, Any] = {"conversation": None, "outputs": [], "memories": []}
@@ -479,22 +502,12 @@ def create_package(
         json.dump(manifest, fh, ensure_ascii=False, indent=2)
         fh.write("\n")
 
-    readme = (
-        "PACOTE COMPARTILHADO DO UFVAI\n"
-        "=============================\n\n"
-        f"Slug: {slug}\n"
-        f"Criado em: {manifest['created']}\n"
-        f"Itens: conversa={'sim' if items['conversation'] else 'não'}, "
-        f"outputs={len(items['outputs'])}, memórias={len(items['memories'])}\n"
-        + (f"\nRecado do remetente:\n{note}\n" if note else "")
-        + "\nComo receber em outro UFVAI\n"
-        "----------------------------\n"
-        "1. Abra o UFVAI e escolha \"Receber compartilhamento\".\n"
-        "2. Cole o link do arquivo pacote.zip (ou suba o próprio pacote.zip).\n"
-        "3. O UFVAI valida o manifesto e importa em recebidos/<slug>/ e em\n"
-        "   Minha memória > inbox > recebido-<slug>/.\n\n"
-        "O manifesto.json traz o sha256 de cada arquivo: o conteúdo é verificado\n"
-        "na importação e nada existente é sobrescrito.\n"
+    from .shared_readme import build_shared_readme
+
+    readme = build_shared_readme(
+        slug, manifest["created"], note=note,
+        conversation=bool(items["conversation"]),
+        n_outputs=len(items["outputs"]), n_memories=len(items["memories"]),
     )
     with open(os.path.join(base, "LEIA-ME.txt"), "w", encoding="utf-8") as fh:
         fh.write(readme)
@@ -637,11 +650,34 @@ def drive_share(rel: str, visibility: str, emails: Iterable[str] | None = None) 
             ).execute()
             applied.append("anyone")
         else:
+            # O link do zip precisa existir ANTES do convite para ir no corpo
+            # da mensagem. Localiza o zip, monta a mensagem com o link real e
+            # só então envia os convites.
+            zip_id = _wait_child(service, folder_id, "pacote.zip", False)
+            zip_url = ""
+            if zip_id:
+                _meta = service.files().get(
+                    fileId=zip_id, fields="id,name,webViewLink", supportsAllDrives=True
+                ).execute()
+                zip_url = str(
+                    _meta.get("webViewLink") or f"https://drive.google.com/file/d/{zip_id}/view"
+                )
+            zip_link = zip_url or (
+                f"https://drive.google.com/file/d/{zip_id}/view" if zip_id else ""
+            )
+            from .shared_readme import build_shared_readme
+
+            folder_link = f"https://drive.google.com/drive/folders/{folder_id}"
+            email_message = build_shared_readme(
+                os.path.basename(str(rel)), "",
+                zip_url=zip_link, folder_url=folder_link,
+            )
             for email in emails or []:
                 service.permissions().create(
                     fileId=folder_id,
                     body={"type": "user", "role": "reader", "emailAddress": email},
-                    sendNotificationEmail=True, fields="id", supportsAllDrives=True,
+                    sendNotificationEmail=True, emailMessage=email_message,
+                    fields="id", supportsAllDrives=True,
                 ).execute()
                 applied.append(email)
         zip_id = _wait_child(service, folder_id, "pacote.zip", False)
@@ -896,7 +932,7 @@ def import_package(zip_path: str, source: Mapping[str, Any] | None = None) -> di
             if hashlib.sha256(data).hexdigest() != str(item.get("sha256") or ""):
                 raise ShareError(f"O conteúdo de {path} não confere com o manifesto.")
 
-        received = _unique_dir(os.path.join(root, "recebidos"), slug)
+        received = _unique_dir(received_dir(), slug)
         os.makedirs(received, exist_ok=True)
         memory_dir = _unique_dir(os.path.join(root, "vault", "inbox"), f"recebido-{slug}")
         os.makedirs(memory_dir, exist_ok=True)
@@ -974,28 +1010,291 @@ def _package_info(base: str) -> dict[str, Any]:
     }
 
 
+# ── escopo da conversa (outputs/memórias ligados à sessão) ────────────────
+#
+# Pedido do autor (13/12/2026): ao compartilhar, aparecerem as memórias e os
+# outputs DA CONVERSA que se quer compartilhar — buscar as pastas e memórias
+# da conversa. Três sinais, em ordem de força:
+#   1. caminho citado no texto/ferramentas da conversa (fraco: só o nome);
+#   2. arquivo alterado por uma ferramenta (escrita) na conversa;
+#   3. nota gravada pela memória durante a conversa (frontmatter com o
+#      `session_id` desta sessão).
+# Há ainda um sinal auxiliar: o diretório melhor citado (a "pasta da
+# conversa") tem todos os seus arquivos marcados. Nada é inventado: só entra
+# quem foi citado/alterado/gravado, ou está dentro da pasta da conversa.
+
+# Ferramentas que ESCREVEM arquivo (sinal forte, como a escrita da conversa).
+_WRITE_TOOLS = frozenset({
+    "write", "edit", "apply_patch", "notebookedit", "multiedit",
+})
+_CONV_TEXT_LIMIT = 2_000_000   # teto de texto varrido por conversa
+_CONV_JSON_LIMIT = 200_000     # teto de JSON serializado por ferramenta
+
+
+def _conv_scalar_paths(value: Any, out: list[str], depth: int = 0) -> None:
+    """Coleta strings de caminhos em estruturas aninhadas (input/output)."""
+    if depth > 6:
+        return
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _conv_scalar_paths(item, out, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _conv_scalar_paths(item, out, depth + 1)
+
+
+def _conv_norm(value: str) -> str:
+    """Normaliza um caminho citado (separadores `/`, sem `./` inicial)."""
+    return str(value or "").replace("\\", "/").strip().lstrip("./")
+
+
+def _conv_tool_strings(tool: Mapping[str, Any]) -> list[str]:
+    strings: list[str] = []
+    for field in ("input", "output", "title"):
+        value = tool.get(field)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            strings.append(value)
+        else:
+            try:
+                strings.append(json.dumps(value, ensure_ascii=False)[:_CONV_JSON_LIMIT])
+            except (TypeError, ValueError):
+                pass
+    return strings
+
+
+def _conv_session_notes(sid: str) -> set[str]:
+    """Notas da memória gravadas com o `session_id` desta conversa."""
+    found: set[str] = set()
+    vault = os.path.join(root_dir(), "vault")
+    if not sid or not os.path.isdir(vault):
+        return found
+    pattern = re.compile(r'^session_id:\s*"?' + re.escape(sid) + r'"?\s*$', re.M)
+    for dirpath, dirnames, filenames in os.walk(vault):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in EXCLUDED_VAULT_DIRS and not d.startswith(".")
+        ]
+        for filename in filenames:
+            if not filename.lower().endswith(".md"):
+                continue
+            full = os.path.join(dirpath, filename)
+            if os.path.islink(full):
+                continue
+            if pattern.search(_read_text(full, 12_000)):
+                found.add(_rel(full, root_dir()))
+    return found
+
+
+def conversation_scope(
+    sid: str,
+    rows: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+    memories: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Outputs/memórias DESTA conversa (critério estrito, por caminho).
+
+    Relato do autor (14/12): "o filtro não funciona — tem vários arquivos que
+    não são desta conversa". Causas encontradas e removidas:
+
+    1. **janela temporal** (tudo modificado durante a conversa, mesmo por
+       outra sessão) — removida;
+    2. **pasta inteira** (qualquer menção marcava a pasta `outputs-*` toda)
+       — removida;
+    3. **JSON de saída de ferramenta varrido como "menção"**: uma listagem
+       (`ls`/`find`/`glob`) despejava milhares de caminhos no histórico e
+       tudo virava "citado" — a menção agora só vale no **texto visível**
+       (mensagens do usuário/assistente);
+    4. **mesmo diretório de uma escrita** marcava irmãos nunca tocados —
+       removido: escrita vale só para o arquivo exato.
+
+    Entram apenas:
+    - arquivo **escrito/editado** por ferramenta de escrita nesta conversa
+      (caminho exato, normalizado para relativo à raiz);
+    - arquivo **citado por caminho relativo** no texto visível;
+    - nota de memória gravada com o ``session_id`` desta sessão.
+    """
+    root = root_dir()
+    texts: list[str] = []
+    created_ms: list[int] = []
+    write_paths: set[str] = set()
+
+    def _norm_candidate(value: str) -> str:
+        """Normaliza um candidato a caminho para relativo à raiz (ou '')."""
+        item = _conv_norm(value)
+        if not item or "/" not in item:
+            return ""
+        if os.path.isabs(item):
+            try:
+                rel = _rel(item, root).replace("\\", "/")
+            except Exception:  # noqa: BLE001
+                return ""
+            return "" if rel.startswith("..") else rel
+        # descarta prosa com espaços (ex.: saída de ferramenta inteira)
+        if " " in item or "\n" in item:
+            return ""
+        return item
+
+    def _write_paths_of(tool: Mapping[str, Any]) -> list[str]:
+        """Caminhos de arquivo que ESTA ferramenta escreveu/editou."""
+        name = str(tool.get("name") or "").lower()
+        if name not in _WRITE_TOOLS:
+            return []
+        inp = tool.get("input")
+        found: list[str] = []
+        if isinstance(inp, Mapping):
+            for key in ("filePath", "path", "file_path", "filename", "filepath"):
+                value = inp.get(key)
+                if isinstance(value, str):
+                    norm = _norm_candidate(value)
+                    if norm:
+                        found.append(norm)
+        return found
+
+    for row in rows or []:
+        created = int(row.get("created") or 0)
+        if created:
+            created_ms.append(created)
+        for field in ("text", "reasoning"):
+            value = row.get(field)
+            if isinstance(value, str) and value:
+                texts.append(value)
+        for tool in row.get("tools") or []:
+            if not isinstance(tool, Mapping):
+                continue
+            write_paths.update(_write_paths_of(tool))
+
+    # menção = caminho citado no TEXTO VISÍVEL (nunca no JSON de ferramenta)
+    cited: set[str] = set()
+    for blob in texts:
+        for match in re.findall(r"[A-Za-z0-9_][^\s\"'<>()\[\]{},;]*", blob):
+            norm = _norm_candidate(match)
+            if norm:
+                cited.add(norm)
+
+    session_notes = _conv_session_notes(sid)
+
+    def _rel_of(item: Mapping[str, Any]) -> str:
+        # list_* já devolvem o caminho relativo à raiz (ex.: "outputs-x/a.md")
+        path = str(item.get("path") or "").replace("\\", "/")
+        if not path:
+            return ""
+        return _rel(path, root) if os.path.isabs(path) else path
+
+    def _in_write(item: Mapping[str, Any]) -> bool:
+        return _rel_of(item) in write_paths
+
+    def _mentioned(item: Mapping[str, Any]) -> bool:
+        return _rel_of(item) in cited
+
+    scoped_outputs = [
+        _rel_of(item)
+        for item in outputs
+        if _in_write(item) or _mentioned(item)
+    ]
+    scoped_memories = [
+        _rel_of(item)
+        for item in memories
+        if _mentioned(item) or _rel_of(item) in session_notes
+    ]
+    real_ms = [n for n in created_ms if n > 1_000_000_000_000]
+    return {
+        "scopedOutputs": [p for p in scoped_outputs if p],
+        "scopedMemories": [p for p in scoped_memories if p],
+        "scope": {
+            "start": min(real_ms) if real_ms else 0,
+            "end": max(real_ms) if real_ms else 0,
+            "folder": "",
+            "paths": sorted(write_paths | session_notes),
+        },
+        "debug": {
+            "writePaths": sorted(write_paths),
+            "citedPaths": len(cited),
+            "sessionNotes": sorted(session_notes),
+            "rows": len(rows or []),
+        },
+    }
+
 def api_catalog(sid: str = "") -> dict[str, Any]:
+    outputs = list_outputs()
+    memories = list_memories()
     conversation: dict[str, Any] = {"available": False, "sid": "", "title": "", "messages": 0}
+    scoped_outputs: list[str] = []
+    scoped_memories: list[str] = []
+    scope: dict[str, Any] = {"start": 0, "end": 0, "folder": "", "paths": []}
     if sid:
         try:
             from . import webapi
 
             row = webapi.session(sid) or {}
+            rows = webapi.messages(sid, limit=500) if row else []
             conversation = {
                 "available": bool(row),
                 "sid": sid,
                 "title": str(row.get("title") or ""),
-                "messages": len(webapi.messages(sid, limit=500)),
+                "messages": len(rows),
             }
+            if rows:
+                found = conversation_scope(sid, rows, outputs, memories)
+                scoped_outputs = found["scopedOutputs"]
+                scoped_memories = found["scopedMemories"]
+                scope = found["scope"]
         except Exception:  # noqa: BLE001 — catálogo não depende da conversa
             conversation = {"available": False, "sid": sid, "title": "", "messages": 0}
     return {
         "ok": True,
         "root": root_dir(),
         "conversation": conversation,
-        "outputs": list_outputs(),
-        "memories": list_memories(),
+        "outputs": outputs,
+        "memories": memories,
+        "scopedOutputs": scoped_outputs,
+        "scopedMemories": scoped_memories,
+        "scope": scope,
     }
+
+
+
+
+def _rewrite_package_readme(
+    rel: str,
+    manifest: Mapping[str, Any],
+    zip_url: str = "",
+    folder_url: str = "",
+    note: str = "",
+) -> None:
+    """Regenera LEIA-ME.txt com os links reais e refaz o pacote.zip.
+
+    O zip é refeito porque o próprio arquivo distribuído precisa conter o
+    link (é o arquivo que o destinatário baixa/sobe). Best-effort: falha de
+    disco aqui não pode derrubar um compartilhamento já aplicado.
+    """
+    from .shared_readme import build_shared_readme
+
+    base = os.path.join(root_dir(), rel)
+    items = manifest.get("items") or {}
+    text = build_shared_readme(
+        str(manifest.get("slug") or os.path.basename(base)),
+        str(manifest.get("created") or ""),
+        note=note or str(manifest.get("note") or ""),
+        conversation=bool(items.get("conversation")),
+        n_outputs=len(items.get("outputs") or []),
+        n_memories=len(items.get("memories") or []),
+        zip_url=zip_url,
+        folder_url=folder_url,
+    )
+    with open(os.path.join(base, "LEIA-ME.txt"), "w", encoding="utf-8") as fh:
+        fh.write(text)
+    zip_path = os.path.join(base, "pacote.zip")
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for dirpath, _dirnames, filenames in os.walk(base):
+            for filename in sorted(filenames):
+                if filename == "pacote.zip":
+                    continue
+                full = os.path.join(dirpath, filename)
+                zf.write(full, os.path.relpath(full, base).replace(os.sep, "/"))
 
 
 def api_create(body: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1035,6 +1334,37 @@ def api_create(body: Mapping[str, Any] | None) -> dict[str, Any]:
     share = drive_share(created["path"], visibility, emails)
     if not share.get("ok"):
         warnings.append(str(share.get("error") or ""))
+    # v0.7.13 (sem bump): com o compartilhamento aplicado, o LEIA-ME é
+    # regenerado já com o LINK REAL do pacote.zip (e o zip é refeito), para o
+    # destinatário encontrar o link dentro do próprio pacote.
+    zip_url = str(share.get("zipUrl") or "")
+    folder_url = str(share.get("folderUrl") or "")
+    readme_text = ""
+    try:
+        _rewrite_package_readme(
+            created["path"], created["manifest"],
+            zip_url=zip_url, folder_url=folder_url,
+            note=str(data.get("note") or ""),
+        )
+        readme_text = _read_text(
+            os.path.join(root_dir(), created["path"], "LEIA-ME.txt")
+        )
+    except Exception:  # noqa: BLE001 — o pacote já foi compartilhado
+        readme_text = ""
+    # Mensagem pronta para enviar ao destinatário. No modo por e-mail ela
+    # viaja no CORPO da notificação do Drive (parâmetro `message`), com o
+    # link real do pacote.zip.
+    from .shared_readme import build_shared_readme
+
+    _items = created["manifest"].get("items") or {}
+    message_text = build_shared_readme(
+        created["slug"], created["manifest"]["created"],
+        note=str(data.get("note") or ""),
+        conversation=bool(_items.get("conversation")),
+        n_outputs=len(_items.get("outputs") or []),
+        n_memories=len(_items.get("memories") or []),
+        zip_url=zip_url, folder_url=folder_url,
+    )
     account = drive_account()
     if account:
         created["manifest"]["sender"]["email"] = account
@@ -1067,6 +1397,8 @@ def api_create(body: Mapping[str, Any] | None) -> dict[str, Any]:
             "bytes": created["bytes"],
             "zip": created["zip"],
         },
+        "message": message_text,
+        "readme": readme_text,
         "share": {
             "visibility": visibility,
             "folderUrl": str(share.get("folderUrl") or ""),
@@ -1079,9 +1411,12 @@ def api_create(body: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def api_list() -> dict[str, Any]:
-    base = os.path.join(root_dir(), "compartilhamentos")
     rows: list[dict[str, Any]] = []
-    if os.path.isdir(base):
+    # 14/12 (sem bump): pasta nova (backups/) + legada (raiz) — pacotes antigos
+    # continuam listáveis e revogáveis.
+    for base in (shares_dir(), os.path.join(root_dir(), LEGACY_SHARES_DIRNAME)):
+        if not os.path.isdir(base):
+            continue
         for name in sorted(os.listdir(base), reverse=True):
             full = os.path.join(base, name)
             if os.path.isdir(full) and os.path.isfile(os.path.join(full, "manifest.json")):
@@ -1093,8 +1428,11 @@ def api_list() -> dict[str, Any]:
 def api_revoke(body: Mapping[str, Any] | None) -> dict[str, Any]:
     data = body if isinstance(body, Mapping) else {}
     rel = str(data.get("path") or "").strip()
-    if not rel.startswith("compartilhamentos/"):
-        raise ShareError("Informe o caminho do pacote em compartilhamentos/.")
+    prefixes = (f"{BACKUPS_DIRNAME}/{SHARES_DIRNAME}/", f"{LEGACY_SHARES_DIRNAME}/")
+    if not any(rel.startswith(prefix) for prefix in prefixes):
+        raise ShareError(
+            f"Informe o caminho do pacote em {BACKUPS_DIRNAME}/{SHARES_DIRNAME}/."
+        )
     _safe_join(root_dir(), rel)
     removed = drive_revoke(rel)
     side_path = os.path.join(root_dir(), rel, "compartilhamento.json")

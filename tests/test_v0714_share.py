@@ -231,3 +231,114 @@ def test_rotas_existem_nos_dois_servidores():
         assert 'sub == "catalog"' in src, name
         assert 'sub == "receive"' in src, name
         assert 'sub == "revoke"' in src, name
+
+
+def _rows_scoped():
+    return [
+        {"role": "user", "text": "gere o relatório em outputs-x/a.md", "created": 1_700_000_000_000},
+        {"role": "assistant", "text": "feito", "created": 1_700_000_100_000,
+         "tools": [{"name": "write", "status": "completed",
+                    "input": {"filePath": "outputs-x/sub/b.txt"}, "output": "ok"}]},
+    ]
+
+
+def test_escopo_da_conversa_marca_mencionados_escritos_e_pasta(root):
+    (root / "outputs-x" / "c.txt").write_text("extra\n", encoding="utf-8")
+    (root / "outputs-y").mkdir(parents=True)
+    (root / "outputs-y" / "d.txt").write_text("longe\n", encoding="utf-8")
+    (root / "vault" / "sessions").mkdir(parents=True, exist_ok=True)
+    (root / "vault" / "sessions" / "2026-12-13-x.md").write_text(
+        "---\nsession_id: ses_escopo\n---\n\nlog\n", encoding="utf-8",
+    )
+    outputs = share.list_outputs()
+    memories = share.list_memories()
+    found = share.conversation_scope("ses_escopo", _rows_scoped(), outputs, memories)
+    scoped = set(found["scopedOutputs"])
+    assert "outputs-x/a.md" in scoped        # citado no texto
+    assert "outputs-x/sub/b.txt" in scoped   # escrito por ferramenta
+    assert "outputs-x/c.txt" not in scoped   # mesma pasta, SEM sinal: fora (14/12)
+    assert "outputs-y/d.txt" not in scoped   # pasta alheia, sem sinal
+    assert "vault/sessions/2026-12-13-x.md" in set(found["scopedMemories"])
+    assert found["scope"]["folder"] == ""   # sem "pasta da conversa" (14/12)
+    assert found["scope"]["start"] == 1_700_000_000_000
+
+
+def test_api_catalog_traz_o_escopo_da_sessao(root, monkeypatch):
+    from pesquisai import webapi
+
+    (root / "vault" / "sessions").mkdir(parents=True, exist_ok=True)
+    (root / "vault" / "sessions" / "s.md").write_text(
+        "---\nsession_id: ses_escopo\n---\n\nlog\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(webapi, "session", lambda sid: {"title": "T"})
+    monkeypatch.setattr(webapi, "messages", lambda sid, limit=500: _rows_scoped())
+    cat = share.api_catalog("ses_escopo")
+    assert cat["conversation"]["available"] is True
+    assert "outputs-x/a.md" in cat["scopedOutputs"]
+    assert "vault/sessions/s.md" in cat["scopedMemories"]
+    assert cat["scope"]["folder"] == ""
+
+
+def test_leia_me_regenerado_traz_o_link_real(root, monkeypatch):
+    marker = {"zipUrl": "https://drive.google.com/file/d/ZREAL/view",
+              "folderUrl": "https://drive.google.com/drive/folders/FREAL"}
+
+    def fake_share(rel, visibility, emails=None):
+        return {"ok": True, "folderId": "FREAL",
+                "folderUrl": marker["folderUrl"], "zipId": "ZREAL",
+                "zipUrl": marker["zipUrl"], "applied": [visibility]}
+
+    monkeypatch.setattr(share, "drive_share", fake_share)
+    monkeypatch.setattr(share, "drive_account", lambda: "")
+    out = share.api_create({
+        "outputs": ["outputs-x/a.md"], "visibility": "anyone", "confirmPublic": True,
+        "note": "leia com atenção",
+    })
+    assert marker["zipUrl"] in out["message"]
+    assert "Cole o link do arquivo pacote.zip:" in out["message"]
+    assert "leia com atenção" in out["message"]
+    assert marker["zipUrl"] in out["readme"]
+    zip_path = root / out["package"]["path"] / "pacote.zip"
+    with zipfile.ZipFile(zip_path) as zf:
+        inside = zf.read("LEIA-ME.txt").decode("utf-8")
+    assert marker["zipUrl"] in inside
+
+
+def test_pacotes_ficam_dentro_de_backups_e_legado_continua_visivel(root, monkeypatch):
+    """14/12: compartilhamentos/ e recebidos/ dentro de backups/ (pedido do
+    autor); pacote antigo na raiz continua listável e revogável."""
+    monkeypatch.setattr(share, "drive_share", lambda rel, v, e=None: {
+        "ok": True, "folderId": "F", "folderUrl": "https://drive.google.com/drive/folders/F",
+        "zipId": "Z", "zipUrl": "https://drive.google.com/file/d/Z/view", "applied": [v],
+    })
+    monkeypatch.setattr(share, "drive_account", lambda: "")
+    monkeypatch.setattr(share, "drive_revoke", lambda rel: 2)
+
+    created = share.create_package(outputs=["outputs-x/a.md"])
+    assert created["path"].startswith("backups/compartilhamentos/")
+    assert (root / created["path"] / "manifest.json").is_file()
+    assert not (root / "compartilhamentos").exists()
+
+    # pacote legado na raiz: continua na lista e pode ser revogado
+    legacy = root / "compartilhamentos" / "legado-1"
+    legacy.mkdir(parents=True)
+    (legacy / "manifest.json").write_text(
+        json.dumps({"format": share.FORMAT, "created": "2026-12-13T00:00:00Z",
+                    "slug": "legado-1", "items": {"conversation": None,
+                    "outputs": [], "memories": []}}),
+        encoding="utf-8",
+    )
+    listed = {row["path"] for row in share.api_list()["packages"]}
+    assert created["path"] in listed
+    assert "compartilhamentos/legado-1" in listed
+
+    revoked = share.api_revoke({"path": "compartilhamentos/legado-1"})
+    assert revoked["revoked"] == 2
+    revoked_new = share.api_revoke({"path": created["path"]})
+    assert revoked_new["revoked"] == 2
+    with pytest.raises(share.ShareError):
+        share.api_revoke({"path": "outputs-x/a.md"})
+
+    # recebimento também cai dentro de backups/
+    result = share.import_package(str(root / created["path"] / "pacote.zip"))
+    assert result["imported"]["outputs"][0].startswith("backups/recebidos/")

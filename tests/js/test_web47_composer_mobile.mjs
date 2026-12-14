@@ -50,8 +50,8 @@ check('content-visibility REMOVIDO de .answer',
   !/\.answer\s*\{[^}]*content-visibility/.test(CSS));
 check('#jump-btn sticky (não absolute)',
   /\.jump-btn\s*\{[^}]*position:\s*sticky/.test(CSS));
-check('#jump-btn[hidden] continua oculto',
-  /\.jump-btn\[hidden\]\s*\{[^}]*display:\s*none\s*!important/.test(CSS));
+check('#jump-btn[hidden] continua oculto (visibility, sem mudar a altura)',
+  /\.jump-btn\[hidden\]\s*\{[^}]*visibility:\s*hidden\s*!important/.test(CSS));
 
 console.log(`\nRESULTADO: ${pass} passaram, ${fail} falharam`);
 process.exit(fail === 0 ? 0 : 1);

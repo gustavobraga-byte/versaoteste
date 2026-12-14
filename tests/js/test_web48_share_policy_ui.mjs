@@ -76,8 +76,8 @@ const fetchMock = async (url, opts = {}) => {
     return reply({
       ok: true, slug: 'compartilhado-x', source: { kind: 'drive-link', id: 'ID1' },
       imported: {
-        conversation: 'recebidos/compartilhado-x/conversa.md',
-        outputs: ['recebidos/compartilhado-x/outputs/outputs-x/a.md'],
+        conversation: 'backups/recebidos/compartilhado-x/conversa.md',
+        outputs: ['backups/recebidos/compartilhado-x/outputs/outputs-x/a.md'],
         memories: ['vault/inbox/recebido-compartilhado-x/x.md'],
       },
       warnings: [],
@@ -89,7 +89,7 @@ const fetchMock = async (url, opts = {}) => {
   }
   if (url.includes('/share/list')) return reply({
     ok: true,
-    packages: [{ slug: 's1', path: 'compartilhamentos/s1', created: '2026-12-13T20:00:00Z',
+    packages: [{ slug: 's1', path: 'backups/compartilhamentos/s1', created: '2026-12-13T20:00:00Z',
       visibility: 'anyone', emails: [], folderUrl: 'https://drive.google.com/drive/folders/F1',
       zipUrl: 'https://drive.google.com/file/d/Z1/view', files: 2, bytes: 100 }],
   });
@@ -100,7 +100,7 @@ const fetchMock = async (url, opts = {}) => {
     }
     return reply({
       ok: true,
-      package: { slug: 's1', path: 'compartilhamentos/s1', files: 2, bytes: 100 },
+      package: { slug: 's1', path: 'backups/compartilhamentos/s1', files: 2, bytes: 100 },
       share: { visibility: body.visibility, folderUrl: 'https://drive.google.com/drive/folders/F1',
         zipUrl: 'https://drive.google.com/file/d/Z1/view', zipId: 'Z1', emails: body.emails || [] },
       warnings: [],
@@ -240,7 +240,7 @@ check('resultado mostra a memória importada',
 console.log('\n[5] meus compartilhamentos e revogação');
 await api.openMyShares();
 await until(() => doc.querySelector('#shares-list').textContent.includes('s1'));
-check('pacote listado', doc.querySelector('#shares-list').textContent.includes('compartilhamentos/s1'));
+check('pacote listado', doc.querySelector('#shares-list').textContent.includes('backups/compartilhamentos/s1'));
 const revokeBtn = [...doc.querySelectorAll('#shares-list button')].find((b) => b.textContent.includes('Revogar'));
 check('botão revogar presente', !!revokeBtn);
 sent.length = 0;
@@ -249,7 +249,70 @@ await until(() => !doc.querySelector('#ask-modal').hidden);
 doc.querySelector('#ask-ok').click();
 await until(() => sent.some((s) => s.route === 'revoke'));
 const revokePost = sent.find((s) => s.route === 'revoke');
-check('POST /share/revoke com o caminho', !!revokePost && revokePost.body.path === 'compartilhamentos/s1');
+check('POST /share/revoke com o caminho', !!revokePost && revokePost.body.path === 'backups/compartilhamentos/s1');
+
+
+/* ---- escopo da conversa + selecionar tudo (v0.7.13) ----------------------- */
+console.log('\n[6] escopo da conversa: pré-seleção, selecionar tudo, ver tudo');
+{
+  const sh = api.shareStateInit();
+  sh.catalog = {
+    ok: true,
+    conversation: { available: true, sid: 'ses_1', title: 'Sessão teste', messages: 3 },
+    outputs: [
+      { path: 'outputs-x/a.md', name: 'a.md', folder: 'outputs-x', size: 10 },
+      { path: 'outputs-y/z.md', name: 'z.md', folder: 'outputs-y', size: 20 },
+    ],
+    memories: [
+      { path: 'vault/research/x.md', title: 'Nota X', type: 'research', updated: '2026-12-10', preview: 'p' },
+      { path: 'vault/research/old.md', title: 'Nota antiga', type: 'research', updated: '2026-01-01', preview: 'q' },
+    ],
+    scopedOutputs: ['outputs-x/a.md'],
+    scopedMemories: ['vault/research/x.md'],
+    scope: { start: 1, end: 2, folder: 'outputs-x', paths: [] },
+  };
+  api.shareScopedFromCatalog(sh.catalog);
+  api.shareDefaultSelection(sh.catalog);
+  api.renderShareLists();
+
+  const outList = doc.querySelector('#share-out-list');
+  const memList = doc.querySelector('#share-mem-list');
+  check('só o output da conversa aparece (escopo)', outList.textContent.includes('a.md') && !outList.textContent.includes('z.md'));
+  check('só a memória da conversa aparece (escopo)', memList.textContent.includes('Nota X') && !memList.textContent.includes('Nota antiga'));
+  check('pré-seleção marca o output da conversa', sh.outputs.has('outputs-x/a.md') && sh.outputs.size === 1);
+  check('pré-seleção marca a memória da conversa', sh.memories.has('vault/research/x.md') && sh.memories.size === 1);
+  const outCb = outList.querySelector('input[type="checkbox"]');
+  check('checkbox do item da conversa vem marcado', !!outCb && outCb.checked === true);
+  check('etiqueta "desta conversa" visível', outList.textContent.includes('desta conversa') || outList.textContent.includes('from this conversation'));
+  check('contador de selecionados = 1', doc.querySelector('#share-out-count').textContent === '1');
+
+  // ver tudo revela o restante
+  const showAll = doc.querySelector('#share-showall-out');
+  showAll.checked = true;
+  showAll.dispatchEvent(new win.Event('change', { bubbles: true }));
+  check('"ver tudo" mostra o output fora do escopo', doc.querySelector('#share-out-list').textContent.includes('z.md'));
+
+  // selecionar tudo marca tudo que está visível
+  doc.querySelector('#share-out-all').click();
+  check('selecionar tudo marca os visíveis', sh.outputs.has('outputs-x/a.md') && sh.outputs.has('outputs-y/z.md'));
+  check('contador atualiza para 2', doc.querySelector('#share-out-count').textContent === '2');
+
+  // limpar esvazia
+  doc.querySelector('#share-out-none').click();
+  check('limpar esvazia a seleção', sh.outputs.size === 0);
+  doc.querySelector('#share-mem-all').click();
+  check('selecionar tudo (memórias) marca as visíveis', sh.memories.has('vault/research/x.md'));
+
+  // resultado: mensagem com o link real
+  api.renderShareResult({
+    package: { path: 'backups/compartilhamentos/s1' },
+    share: { folderUrl: 'https://drive.google.com/drive/folders/F1', zipUrl: 'https://drive.google.com/file/d/Z1/view' },
+    message: '2. Cole o link do arquivo pacote.zip: https://drive.google.com/file/d/Z1/view',
+  });
+  const msgArea = doc.querySelector('#share-message');
+  check('mensagem com o link real é exibida', !!msgArea && msgArea.value.includes('https://drive.google.com/file/d/Z1/view'));
+  check('bloco da mensagem visível', doc.querySelector('#share-message-block').hidden === false);
+}
 
 console.log(`\nRESULTADO: ${pass} passaram, ${fail} falharam`);
 dom.window.close();

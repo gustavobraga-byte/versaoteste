@@ -153,6 +153,40 @@ api.noteNewContent(1);
 check('conta conteúdo novo', api.state.newSinceScroll === 2);
 check('rótulo do botão mostra ↓ 2', jump.textContent.includes('2'));
 
+
+/* ---- tremido no fim (14/12): idempotência + guarda de fim ---------------- */
+console.log('\n[8] tremido no fim: sem ciclo de layout');
+{
+  // já no fim: scrollToEnd não deve tocar no scrollTop nem no botão
+  api.resetScrollMemory();
+  dims.h = 2000;
+  topY = 1800;
+  const before = thread.scrollTop;
+  api.scrollToEnd(false);
+  check('já no fim: scrollToEnd é no-op', thread.scrollTop === before);
+  check('botão continua oculto', jump.hidden === true);
+
+  // showJump repetido não muda nada quando o estado não muda
+  const lblBefore = jump.getAttribute('aria-label');
+  api.showJump(false);
+  api.showJump(false);
+  check('showJump(false) repetido é idempotente', jump.hidden === true && jump.getAttribute('aria-label') === lblBefore);
+
+  // conteúdo novo continua rolando (o no-op não pode travar o acompanhamento)
+  dims.h = 2600;
+  topY = 1800;
+  api.scheduleScrollToEnd(false);
+  flushRaf();
+  check('conteúdo novo ainda rola para o fim', thread.scrollTop === 2400);
+
+  // CSS: o botão não pode ocupar altura quando oculto (visibility, não display)
+  const css = fs.readFileSync(path.join(HERE, '../../pesquisai/webui/app.css'), 'utf8');
+  check('#jump-btn[hidden] usa visibility (sem mudar scrollHeight)',
+    /\.jump-btn\[hidden\]\s*\{[^}]*visibility:\s*hidden/.test(css));
+  check('#jump-btn[hidden] NÃO usa display:none',
+    !/\.jump-btn\[hidden\]\s*\{[^}]*display:\s*none/.test(css));
+}
+
 console.log(`\nRESULTADO: ${pass} passaram, ${fail} falharam`);
 dom.window.close();
 process.exit(fail === 0 ? 0 : 1);
