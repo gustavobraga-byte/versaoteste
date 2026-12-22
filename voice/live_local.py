@@ -774,6 +774,9 @@ class LocalLiveSession(LiveSession):
 
     async def _transcrever_e_enfileirar(self, pcm: bytes) -> None:
         """WAV temporário → ``engine.transcribe`` (executor) → turno."""
+        # v0.7.13-voz-fix: o diretório tmp pode ter sido removido depois do
+        # boot (ex.: sincronização do repo/limpeza) — recria antes de gravar.
+        TMP.mkdir(parents=True, exist_ok=True)
         caminho = TMP / f"vad_{uuid.uuid4().hex}.wav"
         try:
             gravar_wav(caminho, pcm, TAXA_ENTRADA)

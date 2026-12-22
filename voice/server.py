@@ -650,6 +650,7 @@ async def transcribe(file: UploadFile = File(...)):
         return JSONResponse({"error": "Modelo não carregado"}, status_code=503)
     
     ext = Path(file.filename).suffix or ".webm"
+    TMP.mkdir(parents=True, exist_ok=True)
     path = TMP / f"rec_{uuid.uuid4().hex}{ext}"
     content = await file.read()
     path.write_bytes(content)
