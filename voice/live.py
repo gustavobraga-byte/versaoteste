@@ -74,7 +74,16 @@ DEFAULT_MODEL = os.environ.get("UFVAI_LIVE_MODEL", "gemini-3.8-live")
 # function calling nativo nem streaming: a adaptação fica em live_local.py.
 LFM3_LOCAL_MODEL_ID = "lfm3-omni-2b"
 LFM3_LOCAL_MODEL_LABEL = "LFM3-Omni 2B (local)"
-LFM3_ENGINES = frozenset({"google", "lfm3"})
+# v0.7.13-voz-mercurio: `mercurio` = mesma pilha local (LFM3 faz ASR/TTS), mas
+# o cérebro da conversa é o gateway Mercurio da UFV (chat completions via
+# ponte local 127.0.0.1:11537 → VPN). Ver live_local._chat_mercurio.
+MERCURIO_MODEL_ID = "mercurio-chat"
+MERCURIO_MODEL_LABEL = "Mercurio Chat (UFV — via VPN)"
+# v0.7.13-voz-inkling: `inkling` = mesma pilha de voz leve (faster-whisper +
+# Piper) e cérebro no Inkling-2-mini da UFV (API :11437 via ponte 11538).
+INKLING_MODEL_ID = "inkling-2-mini"
+INKLING_MODEL_LABEL = "Assistente Guia UFV"
+LFM3_ENGINES = frozenset({"google", "lfm3", "mercurio", "inkling"})
 # Gênero da voz sintetizada localmente (o motor local não tem lista de vozes).
 LFM3_GENDERS = frozenset({"feminina", "masculina"})
 
@@ -232,13 +241,15 @@ def normalize_live_options(params) -> dict:
         "language": lang,
         "bcp47": MOTOR_LANGUAGES.get(lang, ("pt-BR", "português brasileiro"))[0],
     }
-    if engine == "lfm3":
+    if engine in ("lfm3", "mercurio", "inkling"):
         # Gênero pode chegar como `gender` (painel novo) ou como `voice`
         # (painel antigo, que mandava a voz da lista do Gemini).
         gender = pick("gender", LFM3_GENDERS, pick("voice", LFM3_GENDERS, "feminina"))
+        _modelo = {"lfm3": LFM3_LOCAL_MODEL_ID, "inkling": INKLING_MODEL_ID}.get(engine, MERCURIO_MODEL_ID)
+        _rotulo = {"lfm3": LFM3_LOCAL_MODEL_LABEL, "inkling": INKLING_MODEL_LABEL}.get(engine, MERCURIO_MODEL_LABEL)
         opcoes.update({
-            "model": LFM3_LOCAL_MODEL_ID,
-            "model_label": LFM3_LOCAL_MODEL_LABEL,
+            "model": _modelo,
+            "model_label": _rotulo,
             # `voice` mantém a chave do evento `ready` e do painel de ajustes;
             # no motor local ela carrega o gênero da voz sintetizada.
             "voice": gender,
@@ -1119,6 +1130,9 @@ class LiveSession:
         # de apresentado ao usuário e de ele ter confirmado por voz/fala.
         self.cmd_presented = False
         self.current_command = ""
+        # v0.7.13-voz-inkling: comando exatamente como o modelo o escreveu
+        # (sem o material anexado) — devolvido a ele no bloco de estado.
+        self.comando_sem_anexos = ""
         self.approval_asked = False
         self.user_approved = False
         # Painel de arquivo/texto: só é aberto quando o bot pede (tool call).
@@ -1528,6 +1542,7 @@ class LiveSession:
                 # incluindo o material enviado pelo usuário.
                 comando_exibido = self._command_with_attachments(comando)
                 self.current_command = comando_exibido
+                self.comando_sem_anexos = str(comando or "")
                 self.cmd_presented = True
                 # v0.7.13: no modo acompanhamento, um comando apresentado
                 # é um AJUSTE que exige NOVA confirmação antes da fila.
@@ -1590,7 +1605,13 @@ class LiveSession:
             elif fc.name == "executar_comando":
                 # O material do usuário VAI JUNTO: é este texto que o navegador
                 # copia e que o motor UFVAI recebe.
-                comando = self._command_with_attachments(args.get("comando", ""))
+                _cmd_arg = args.get("comando", "")
+                if self.cmd_presented and self.comando_sem_anexos:
+                    # v0.7.13-voz-inkling: executa EXATAMENTE o que foi
+                    # apresentado na tela (o modelo pode reescrever o texto
+                    # no args — e mudaria o que o usuário aprovou).
+                    _cmd_arg = self.comando_sem_anexos
+                comando = self._command_with_attachments(_cmd_arg)
                 self.current_command = comando
                 modelo = args.get("modelo") or {}
                 # BLOQUEIO: exige que o comando tenha sido apresentado e que o

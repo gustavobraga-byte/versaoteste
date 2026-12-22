@@ -55,6 +55,16 @@
         <path d="M4 11v6"/><path d="M10 6v16"/><path d="M16 2v24"/>
         <path d="M22 7v14"/><path d="M28 11v6"/>
       </g></svg>`,
+    // Assistente "Guia UFV" — 4 pilastras (referência à UFV): frontão + 4
+    // colunas + base, no mesmo traço dos demais ícones.
+    ufv4: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M6 21.5 24 7l18 14.5" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/>
+      <path d="M9 22h30" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+      <g stroke="currentColor" stroke-width="2.8" stroke-linecap="round">
+        <path d="M13.5 25v13"/><path d="M20.5 25v13"/><path d="M27.5 25v13"/><path d="M34.5 25v13"/>
+      </g>
+      <path d="M8 40.5h32M11 44h26" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+    </svg>`,
     spark: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
       <path d="M24 5c1.6 9.8 5.2 13.4 15 15-9.8 1.6-13.4 5.2-15 15-1.6-9.8-5.2-13.4-15-15 9.8-1.6 13.4-5.2 15-15Z"
         fill="currentColor" opacity=".9"/>

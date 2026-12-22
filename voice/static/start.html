@@ -8,24 +8,43 @@
 <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;600;700&family=DM+Mono:wght@400&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="ufvai.css">
 <style>
-  main { width:100%; max-width:860px; margin:0 auto; padding:2.6rem 1rem 3rem; }
+  main { width:100%; max-width:1100px; margin:0 auto; padding:2.6rem 1rem 3rem; }
   .intro { text-align:center; margin-bottom:2rem; }
   .intro h1 { font-size:1.6rem; font-weight:700; margin-bottom:.45rem; }
   .intro h1 b { color:var(--accent); }
   .intro p { color:var(--ink-muted); font-size:.92rem; max-width:600px; margin:0 auto; }
-  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(330px,1fr)); gap:1.3rem; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:1.3rem; }
   .c { padding:1.7rem 1.5rem; display:flex; flex-direction:column; position:relative; }
   .c .ic { width:52px; height:52px; color:var(--accent); margin-bottom:1rem; }
   .c.local .ic { color:#7dd3fc; }
+  .c.guia .ic { color:#c4b5fd; }
   .c h2 { font-size:1.1rem; margin-bottom:.55rem; }
   .c p { color:var(--ink-muted); font-size:.87rem; flex:1; }
   .c .meta { margin-top:1.2rem; display:flex; flex-direction:column; gap:.55rem; }
   .c .meta .line { display:flex; align-items:flex-start; gap:.5rem; font-size:.8rem; color:var(--ink-muted); }
   .c .meta .line svg { width:15px; height:15px; flex-shrink:0; margin-top:2px; color:var(--accent); }
   .c.local .meta .line svg { color:#7dd3fc; }
+  .c.guia .meta .line svg { color:#c4b5fd; }
   .c .badge { position:absolute; top:1.1rem; right:1.1rem; }
+  .c .meta a.link { color:var(--accent); text-decoration:underline; cursor:pointer; }
   .foot { margin-top:1.8rem; text-align:center; color:var(--ink-dim); font-size:.8rem; }
   .foot svg { width:15px; height:15px; vertical-align:-3px; margin-right:.3rem; color:var(--accent); }
+  /* overlay de aviso (VPN / token) */
+  .ovl { position:fixed; inset:0; background:rgba(6,10,16,.72); backdrop-filter:blur(3px);
+         display:none; align-items:center; justify-content:center; z-index:200; padding:1rem; }
+  .ovl.show { display:flex; }
+  .ovl .box { max-width:440px; width:100%; background:var(--panel,#111820); border:1px solid var(--line,#26313c);
+              border-radius:14px; padding:1.4rem 1.4rem 1.2rem; box-shadow:0 12px 40px rgba(0,0,0,.45); }
+  .ovl h3 { font-size:1.05rem; margin:0 0 .5rem; color:var(--ink,#e8eef4); }
+  .ovl p { font-size:.88rem; color:var(--ink-muted,#9fb0c0); margin:.3rem 0 .8rem; line-height:1.45; }
+  .ovl input { width:100%; box-sizing:border-box; padding:.6rem .7rem; border-radius:9px;
+               border:1px solid var(--line,#2a3641); background:#0b1117; color:var(--ink,#e8eef4);
+               font-family:"DM Mono",monospace; font-size:.82rem; }
+  .ovl .acts { display:flex; gap:.6rem; justify-content:flex-end; margin-top:1rem; flex-wrap:wrap; }
+  .ovl button { padding:.55rem 1rem; border-radius:9px; border:1px solid var(--line,#2a3641);
+                background:transparent; color:var(--ink,#e8eef4); font-size:.85rem; cursor:pointer; }
+  .ovl button.primary { background:var(--accent,#e9a23b); border-color:var(--accent,#e9a23b); color:#1a1206; font-weight:700; }
+  .ovl .err { color:#f87171; font-size:.8rem; margin-top:.5rem; min-height:1em; }
 </style>
 </head>
 <body>
@@ -33,7 +52,7 @@
 <main>
   <div class="intro">
     <h1><b>Conversa ao vivo por voz</b></h1>
-    <p>Escolha como deseja conversar. Em ambos os modos o assistente faz uma
+    <p>Escolha como deseja conversar. Em todos os modos o assistente faz uma
     <b>entrevista</b> para entender seu trabalho e entrega o comando pronto para o UFVAI.
     O <b>ditado começa automaticamente</b> assim que você escolher — sem cliques extras.</p>
   </div>
@@ -48,6 +67,19 @@
       <div class="meta">
         <div class="line"><span id="checkIcon"></span><span id="googleStatus">Verificando chave...</span></div>
         <div class="line"><span id="warnIcon"></span><span>Seus dados podem ser usados pelo Google para treinamento no plano gratuito.</span></div>
+      </div>
+    </div>
+
+    <div class="card selectable c guia" id="cardGuia">
+      <span class="badge local" id="guiaBadge">VIA VPN</span>
+      <div class="ic" id="iconGuia"></div>
+      <h2>Assistente Guia UFV</h2>
+      <p>Assistente próprio da UFV (modelo privado, alcançado pela VPN da UFV) na
+      mesma conversa ao vivo, com voz leve local (faster-whisper + Piper, ~200 MB).</p>
+      <div class="meta">
+        <div class="line"><span id="guiaNetIcon"></span><span id="guiaVpnStatus">Verificando a VPN da UFV…</span></div>
+        <div class="line"><span id="guiaTokenIcon"></span><span id="guiaTokenStatus">Token de acesso: verificando…</span> <a class="link" id="guiaTokenLink">informar</a></span></div>
+        <div class="line"><span id="guiaLightIcon"></span><span>Voz leve: ~200 MB na RAM · janela de 32k tokens · 1 pedido por vez.</span></div>
       </div>
     </div>
 
@@ -67,6 +99,34 @@
   <p class="foot"><span id="footIcon"></span>Não sabe por onde começar? É só falar — a entrevista conduz você.</p>
 </main>
 
+<!-- Aviso da VPN: pede para conectar e leva à tela de conexão -->
+<div class="ovl" id="vpnOvl" role="dialog" aria-modal="true">
+  <div class="box">
+    <h3>VPN da UFV não conectada</h3>
+    <p id="vpnOvlMsg">O <b>Assistente Guia UFV</b> só funciona com a VPN da UFV conectada.
+      Vou abrir a tela de conexão da VPN do UFVAI…</p>
+    <div class="acts">
+      <button class="primary" id="vpnGoBtn">Conectar VPN agora</button>
+      <button id="vpnStayBtn">Ficar aqui</button>
+    </div>
+  </div>
+</div>
+
+<!-- Token de acesso do Assistente Guia UFV -->
+<div class="ovl" id="tokOvl" role="dialog" aria-modal="true">
+  <div class="box">
+    <h3>Token de acesso do Assistente Guia UFV</h3>
+    <p>Cole o token (Bearer) fornecido pela UFV. Ele fica guardado cifrado no cofre
+      do UFVAI (no Drive) e é aplicado pela ponte local — nunca aparece em logs nem nas páginas.</p>
+    <input id="tokInput" type="password" autocomplete="off" spellcheck="false" placeholder="Cole o token aqui">
+    <div class="err" id="tokErr"></div>
+    <div class="acts">
+      <button class="primary" id="tokSave">Salvar token</button>
+      <button id="tokCancel">Cancelar</button>
+    </div>
+  </div>
+</div>
+
 <script src="common.js"></script>
 <script>
 document.getElementById('header').innerHTML = ufvaiHeader('Conversa');
@@ -77,11 +137,38 @@ document.getElementById('warnIcon').innerHTML = ufvaiIcon('warn');
 document.getElementById('privIcon').innerHTML = ufvaiIcon('chip');
 document.getElementById('cpuIcon').innerHTML = ufvaiIcon('chip');
 document.getElementById('footIcon').innerHTML = ufvaiIcon('spark');
+document.getElementById('iconGuia').innerHTML = ufvaiIcon('ufv4');
+document.getElementById('guiaNetIcon').innerHTML = ufvaiIcon('warn');
+document.getElementById('guiaTokenIcon').innerHTML = ufvaiIcon('check');
+document.getElementById('guiaLightIcon').innerHTML = ufvaiIcon('chip');
+
+const V = (typeof ufvaiVoiceBase !== 'undefined') ? ufvaiVoiceBase : '';
+
+function enginesalvar(eng){
+  try{localStorage.setItem('ufvai_voice_engine',eng);
+      sessionStorage.setItem('ufvai_voice_engine_session',eng);}catch(e){}
+}
+function abrirMotor(eng){ enginesalvar(eng); location.href = V + '/live?engine=' + eng; }
+
+/* URL do app clássico do UFVAI (porta 8001), que tem o painel da VPN.
+   No proxy do Colab o caminho é /proxy/<porta>/…; fora dele, mesma origem
+   na porta 8001. O ?vpn=1 abre o painel da VPN automaticamente. */
+function vpnConnectUrl(){
+  try{
+    const p = location.pathname || '';
+    const m = p.match(/^(.*\/proxy\/)\d+(\/|$)/);
+    if(m) return m[1] + '8001/?vpn=1';
+    if(location.protocol === 'http:' || location.protocol === 'https:'){
+      return location.protocol + '//' + location.hostname + ':8001/?vpn=1';
+    }
+  }catch(e){}
+  return '/proxy/8001/?vpn=1';
+}
 
 let googleReady=false;
 async function checkGoogle(){
   try{
-    const d = await (await fetch(ufvaiVoiceBase+'/api/status')).json();
+    const d = await (await fetch(V+'/api/status')).json();
     const b=document.getElementById('googleBadge'), s=document.getElementById('googleStatus');
     googleReady=!!d.live_key_configured;
     if(googleReady){
@@ -93,10 +180,83 @@ async function checkGoogle(){
     }
   }catch{ document.getElementById('googleStatus').textContent='Servidor de voz indisponível.'; }
 }
-// Sem chave -> tela de pedido de chave (igual ao início do UFVAI); com chave -> direto.
+
+/* ── Assistente Guia UFV: VPN + token ───────────────────────────────── */
+async function guiaStatus(){
+  const net = document.getElementById('guiaNetStatus');
+  const tok = document.getElementById('guiaTokenStatus');
+  try{
+    const vpn = await (await fetch(V+'/api/vpn/status', {cache:'no-store'})).json();
+    if(vpn && vpn.connected){
+      net.textContent='VPN da UFV conectada — tudo certo.';
+    } else {
+      net.textContent='VPN da UFV desconectada — será solicitada ao entrar.';
+    }
+  }catch(e){ net.textContent='Não foi possível verificar a VPN da UFV.'; }
+  try{
+    const t = await (await fetch(V+'/api/guia/status', {cache:'no-store'})).json();
+    const lk=document.getElementById('guiaTokenLink');
+    if(t && t.configured && t.source==='gateway'){
+      tok.textContent='Token de acesso: gerenciado pelo servidor da UFV (via VPN).';
+      lk.style.display='none';
+    } else if(t && t.configured){
+      tok.textContent='Token de acesso: configurado.';
+      lk.style.display='';
+      lk.textContent='trocar';
+    } else {
+      tok.textContent='Token de acesso: não configurado.';
+      lk.style.display='';
+      lk.textContent='informar';
+    }
+  }catch(e){ tok.textContent='Token de acesso: verificação indisponível.'; }
+}
+document.getElementById('guiaTokenLink').onclick=(e)=>{
+  e.preventDefault();
+  document.getElementById('tokErr').textContent='';
+  document.getElementById('tokInput').value='';
+  document.getElementById('tokOvl').classList.add('show');
+  setTimeout(()=>{try{document.getElementById('tokInput').focus();}catch(_){}},50);
+};
+document.getElementById('tokCancel').onclick=()=>document.getElementById('tokOvl').classList.remove('show');
+async function salvarToken(){
+  const val=document.getElementById('tokInput').value.trim();
+  const err=document.getElementById('tokErr');
+  if(!val){ err.textContent='Cole o token antes de salvar.'; return; }
+  try{
+    const r=await fetch(V+'/api/guia/token',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({token:val})});
+    const d=await r.json();
+    if(!r.ok || !d.ok){ err.textContent=(d && d.error) || 'Falha ao salvar o token.'; return; }
+    document.getElementById('tokOvl').classList.remove('show');
+    guiaStatus();
+  }catch(e){ err.textContent='Servidor de voz indisponível.'; }
+}
+document.getElementById('tokSave').onclick=salvarToken;
+document.getElementById('tokInput').addEventListener('keydown',e=>{
+  if(e.key==='Enter'){e.preventDefault();salvarToken();}
+});
+
+/* Clique no card do Guia UFV: exige VPN conectada; se não estiver, pede
+   para conectar e redireciona para a tela de conexão da VPN. */
+async function guiaClick(){
+  let ok=false;
+  try{ const d=await (await fetch(V+'/api/vpn/status',{cache:'no-store'})).json(); ok=!!(d&&d.connected); }catch(e){ ok=false; }
+  if(ok){ abrirMotor('inkling'); return; }
+  const ovl=document.getElementById('vpnOvl');
+  ovl.classList.add('show');
+  let done=false;
+  const ir=()=>{ if(done) return; done=true; location.href=vpnConnectUrl(); };
+  document.getElementById('vpnGoBtn').onclick=ir;
+  document.getElementById('vpnStayBtn').onclick=()=>{ done=true; ovl.classList.remove('show'); };
+  setTimeout(ir, 2200);
+}
+
 document.getElementById('cardGoogle').onclick=()=>{try{localStorage.setItem('ufvai_voice_engine','google');sessionStorage.setItem('ufvai_voice_engine_session','google')}catch(e){} location.href=ufvaiVoiceBase+(googleReady?'/live?engine=google':'/key');};
 document.getElementById('cardLocal').onclick=()=>{try{localStorage.setItem('ufvai_voice_engine','lfm3');sessionStorage.setItem('ufvai_voice_engine_session','lfm3')}catch(e){} location.href=ufvaiVoiceBase+'/live?engine=lfm3';};
+document.getElementById('cardGuia').onclick=guiaClick;
+
 checkGoogle();
+guiaStatus();
 </script>
 </body>
 </html>

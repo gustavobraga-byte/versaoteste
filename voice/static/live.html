@@ -127,11 +127,11 @@
 
     <section id="localModelCard" class="card" aria-label="Modelo local LFM3-Omni">
       <div class="panel-body" style="padding:1.2rem">
-        <h2>Modelo local (LFM3-Omni)</h2>
+        <h2>Modelo de voz local</h2>
         <div id="localModelStatus">Verificando o modelo local…</div>
         <div class="local-progress" id="localModelProgress"><i id="localModelBar"></i></div>
         <div class="cmd-actions">
-          <button class="btn confirm" id="localDownloadBtn" type="button">Baixar modelo (4,1 GB)</button>
+          <button class="btn confirm" id="localDownloadBtn" type="button">Baixar modelo de voz</button>
           <button class="btn secondary" id="localLoadBtn" type="button">Carregar modelo</button>
         </div>
       </div>
@@ -283,6 +283,8 @@
           <select id="setEngine">
             <option value="google">Google Live (Gemini, na nuvem)</option>
             <option value="lfm3">LFM3-Omni local (nesta máquina)</option>
+            <option value="mercurio">Mercurio Chat (UFV, via VPN — voz local leve)</option>
+            <option value="inkling">Assistente Guia UFV (UFV, via VPN — voz local leve)</option>
           </select>
         </label>
         <label for="setModel"><span id="modelLabelText">Modelo Gemini Live</span>
@@ -342,7 +344,8 @@ const VS_DEFAULT={voice:'Kore',voiceCustom:'',voiceGender:'todas',gender:'femini
 /* Motor da conversa (v0.7.13, sem bump): a MESMA página serve o Gemini Live
    e o LFM3-Omni local. A escolha vem da URL (?engine=lfm3, usada pelo
    seletor /start), do hash/localStorage ou da preferência gravada. */
-function normEngine(v){return (v==='lfm3'||v==='local')?'lfm3':'google';}
+function normEngine(v){return (v==='lfm3'||v==='local')?'lfm3':((v==='mercurio'||v==='inkling')?v:'google');}
+function isLocalEngine(v){var e=normEngine(v);return e==='lfm3'||e==='mercurio'||e==='inkling';}
 /* Gênero conforme a tabela oficial de vozes do Gemini Live/Google TTS
    (14 femininas, 16 masculinas). `voiceGender` é só filtro da interface —
    o que vai à API é sempre o `voice_name`. */
@@ -376,7 +379,11 @@ const VS_MODELS={
 };
 const VS_MODELS_LFM3={
   'lfm3-omni-2b':{label:'LFM3-Omni 2B (local — sem chave)',thinking:['auto']}};
-function modelsForEngine(engine){return normEngine(engine)==='lfm3'?VS_MODELS_LFM3:VS_MODELS;}
+const VS_MODELS_MERCURIO={
+  'mercurio-chat':{label:'Mercurio Chat (UFV — via VPN)',thinking:['auto']}};
+const VS_MODELS_INKLING={
+  'inkling-2-mini':{label:'Assistente Guia UFV',thinking:['auto']}};
+function modelsForEngine(engine){var e=normEngine(engine);return e==='lfm3'?VS_MODELS_LFM3:(e==='mercurio'?VS_MODELS_MERCURIO:(e==='inkling'?VS_MODELS_INKLING:VS_MODELS));}
 const VS_THINK_LABEL={auto:'Automático (padrão do modelo)',MINIMAL:'Mínimo (mais rápido)',
   minimal:'Mínimo (mais rápido)',LOW:'Baixo',low:'Baixo',MEDIUM:'Médio',medium:'Médio',
   HIGH:'Alto',high:'Alto'};
@@ -421,11 +428,11 @@ try{const urlEngine=new URLSearchParams(location.search).get('engine');
   else{voiceEngineSession=normEngine(sessionStorage.getItem('ufvai_voice_engine_session')||'');
     if(sessionStorage.getItem('ufvai_voice_engine_session'))settings.engine=voiceEngineSession;}
 }catch(e){}
-if(settings.engine==='lfm3')settings.model='lfm3-omni-2b';
+if(settings.engine==='lfm3')settings.model='lfm3-omni-2b';if(settings.engine==='mercurio')settings.model='mercurio-chat';if(settings.engine==='inkling')settings.model='inkling-2-mini';
 try{const savedEngine=localStorage.getItem('ufvai_voice_engine');
   if(savedEngine&&!voiceEngineSession&&!new URLSearchParams(location.search).get('engine')&&!fromHash){
     settings.engine=normEngine(savedEngine);
-    if(settings.engine==='lfm3')settings.model='lfm3-omni-2b';}}catch(e){}
+    if(settings.engine==='lfm3')settings.model='lfm3-omni-2b';if(settings.engine==='mercurio')settings.model='mercurio-chat';if(settings.engine==='inkling')settings.model='inkling-2-mini';}}catch(e){}
 function persistSettings(){
   try{localStorage.setItem(VS_KEY,JSON.stringify(settings));}catch(e){}
   try{
@@ -438,9 +445,9 @@ function persistSettings(){
   }catch(e){}}
 function describeSettings(s){
   const vl=VS_VOICES.find(v=>v[0]===s.voice);
-  const voz=s.engine==='lfm3'?(s.voiceGender==='masculina'?'masculina':'feminina')
+  const voz=isLocalEngine(s.engine)?(s.voiceGender==='masculina'?'masculina':'feminina')
     :(vl?s.voice+' ('+vl[1]+', '+vl[2]+')':s.voice);
-  return (s.engine==='lfm3'?'LFM3 local · ':'Gemini · ')+s.model+' · voz '+voz+
+  return (s.engine==='mercurio'?'Mercurio · ':(s.engine==='inkling'?'Guia UFV · ':(isLocalEngine(s.engine)?'LFM3 local · ':'Gemini · ')))+(s.engine==='inkling'?'modelo UFV':s.model)+' · voz '+voz+
     ' · grill-me '+s.grill+' · idioma '+s.language+' · raciocínio '+s.thinking;}
 function effectiveLangCode(){
   if(settings.language!=='motor')return settings.language;
@@ -451,8 +458,8 @@ function localGender(){
 function settingsQuery(){
   const q=new URLSearchParams();
   q.set('engine',normEngine(settings.engine));
-  if(normEngine(settings.engine)==='lfm3'){
-    q.set('model','lfm3-omni-2b');q.set('gender',localGender());
+  if(isLocalEngine(settings.engine)){
+    q.set('model',normEngine(settings.engine)==='mercurio'?'mercurio-chat':(normEngine(settings.engine)==='inkling'?'inkling-2-mini':'lfm3-omni-2b'));q.set('gender',localGender());
     q.set('voice',localGender());
   }else{
     const voice=settings.voice==='__custom__'?String(settings.voiceCustom||'').trim():settings.voice;
@@ -464,10 +471,10 @@ function settingsQuery(){
   return q.toString();}
 function thinkingAllowed(model,engine){
   const mapa=modelsForEngine(engine);
-  return (mapa[model]||mapa['gemini-3.8-live']||mapa['lfm3-omni-2b']||{thinking:['auto']}).thinking;}
+  return (mapa[model]||mapa['gemini-3.8-live']||mapa['lfm3-omni-2b']||mapa['mercurio-chat']||mapa['inkling-2-mini']||{thinking:['auto']}).thinking;}
 function populateVoices(gender,engine){
   const g=gender||'todas';
-  if(normEngine(engine||settings.engine)==='lfm3'){
+  if(isLocalEngine(engine||settings.engine)){
     const grupos=g==='masculina'?['masculina']:g==='feminina'?['feminina']:['feminina','masculina'];
     let html='';
     grupos.forEach(gg=>{html+='<optgroup label="'+(gg==='feminina'?'Feminina':'Masculina')+
@@ -496,17 +503,17 @@ function syncSettingsUI(){
   document.getElementById('setEngine').value=normEngine(draft.engine);
   document.getElementById('setVoiceGender').value=draft.voiceGender||'todas';
   populateVoices(draft.voiceGender,draft.engine);
-  document.getElementById('setVoice').value=draft.engine==='lfm3'
+  document.getElementById('setVoice').value=isLocalEngine(draft.engine)
     ?(draft.voiceGender==='masculina'?'masculina':'feminina'):draft.voice;
   document.getElementById('setVoiceCustom').value=draft.voiceCustom||'';
   document.getElementById('voiceCustomWrap').hidden=
-    normEngine(draft.engine)==='lfm3'||draft.voice!=='__custom__';
+    isLocalEngine(draft.engine)||draft.voice!=='__custom__';
   document.getElementById('modelLabelText').textContent=
-    normEngine(draft.engine)==='lfm3'?'Modelo local':'Modelo Gemini Live';
+    isLocalEngine(draft.engine)?'Modelo local':'Modelo Gemini Live';
   document.getElementById('thinkingSection').style.display=
-    normEngine(draft.engine)==='lfm3'?'none':'';
-  document.getElementById('voiceHelp').textContent=normEngine(draft.engine)==='lfm3'
-    ?'No motor local, a voz é o gênero do sintetizador (TTS). O download do modelo (4,1 GB) só acontece se você pedir.'
+    isLocalEngine(draft.engine)?'none':'';
+  document.getElementById('voiceHelp').textContent=isLocalEngine(draft.engine)
+    ?'No motor local, a voz é o gênero do sintetizador (TTS). O download do modelo de voz só acontece se você pedir.'
     :'As 30 vozes pré-definidas estão separadas por gênero conforme a documentação oficial do Google. "Personalizada" aceita IDs adicionais do AI Studio (biblioteca estendida do Gemini 4 Live).';
   document.getElementById('setTone').value=draft.tone;
   document.getElementById('setAccent').value=draft.accent;
@@ -549,10 +556,13 @@ document.getElementById('settingsOverlay').addEventListener('click',e=>{
       draft[key]=el.value;
       if(id==='setEngine'){
         draft.engine=normEngine(el.value);
-        if(draft.engine==='lfm3'){draft.model='lfm3-omni-2b';draft.thinking='auto';}
-        else if(draft.model==='lfm3-omni-2b')draft.model='gemini-3.8-live';
+        draft.thinking='auto';
+        if(draft.engine==='lfm3')draft.model='lfm3-omni-2b';
+        else if(draft.engine==='mercurio')draft.model='mercurio-chat';
+        else if(draft.engine==='inkling')draft.model='inkling-2-mini';
+        else if(draft.model==='lfm3-omni-2b'||draft.model==='mercurio-chat'||draft.model==='inkling-2-mini')draft.model='gemini-3.8-live';
       }
-      if(id==='setVoiceGender'&&draft.engine!=='lfm3'&&draft.voice!=='__custom__'){
+      if(id==='setVoiceGender'&&!isLocalEngine(draft.engine)&&draft.voice!=='__custom__'){
         const ok=VS_VOICES.some(v=>v[0]===draft.voice&&
           (draft.voiceGender==='todas'||v[2]===draft.voiceGender));
         if(!ok)draft.voice=draft.voiceGender==='masculina'?'Orus':'Kore';
@@ -572,7 +582,7 @@ fetch(ufvaiVoiceBase+'/api/status').then(r=>r.ok?r.json():null).then(s=>{
   if(s.motor_lang&&VS_MOTOR_LABEL[s.motor_lang])motorLang=s.motor_lang;
   let hadStored=!!readHashSettings();
   try{hadStored=hadStored||!!localStorage.getItem(VS_KEY);}catch(e){}
-  if(!hadStored&&settings.engine!=='lfm3'&&s.live_model&&VS_MODELS[s.live_model])settings.model=s.live_model;
+  if(!hadStored&&!isLocalEngine(settings.engine)&&s.live_model&&VS_MODELS[s.live_model])settings.model=s.live_model;
   if(!document.getElementById('settingsOverlay').hidden)syncSettingsUI();
 }).catch(()=>{});
 
@@ -877,6 +887,7 @@ function restartConnection(){
     try{old.onmessage=null;old.onclose=null;old.onerror=null;old.close();}catch(e){}
   }
   connected=false;micActive=false;micReady=false;setOrb(false);syncMicBtn();
+  autoLoadTried=false;
   logEl.innerHTML='';cmdBuffer='';cmdShown=false;awaitingConfirm=false;
   hideFileCard();ttsActive=false;playingChunks=0;ttsTailUntil=0;
   ['cmdCard','resultBox','executeStatus','modelNote']
@@ -918,7 +929,7 @@ document.addEventListener('keydown',e=>{
    O servidor responde `model_not_loaded` quando os pesos ainda não estão
    na memória. Aqui reaproveitamos as rotas de /local (status/download/load)
    e reconectamos sozinhos quando o modelo ficar pronto. */
-let localPollTimer=null,localWaiting=false;
+let localPollTimer=null,localWaiting=false,autoLoadTried=false;
 function showLocalModelPanel(){
   const card=document.getElementById('localModelCard');
   card.style.display='block';localWaiting=true;
@@ -936,13 +947,13 @@ async function checkLocalModel(){
         dl=document.getElementById('localDownloadBtn'),
         ld=document.getElementById('localLoadBtn');
   let d=null;
-  try{d=await(await fetch(ufvaiVoiceBase+'/api/local/status')).json();}
+  try{d=await(await fetch(ufvaiVoiceBase+'/api/local/status?engine='+encodeURIComponent(settings.engine))).json();}
   catch(e){st.textContent='Servidor de voz indisponível: '+e.message;
     localPollTimer=setTimeout(checkLocalModel,4000);return;}
   if(d.loaded){
     st.textContent='Modelo carregado — conectando…';
     hideLocalModelPanel();
-    log('sys','Modelo local LFM3-Omni carregado. Reconectando…');
+    log('sys','Modelo de voz local carregado. Reconectando…');
     setTimeout(restartConnection,300);return;}
   wrap.style.display='none';dl.style.display='';ld.style.display='none';dl.disabled=false;
   if(d.error){st.textContent=d.error;dl.textContent='Tentar novamente';
@@ -954,36 +965,71 @@ async function checkLocalModel(){
   if(d.loading){st.textContent='Carregando o modelo na memória (GPU: ~30 s; CPU: ~1 min)…';
     wrap.style.display='block';bar.style.width='100%';dl.disabled=true;ld.disabled=true;
     localPollTimer=setTimeout(checkLocalModel,2500);return;}
+  if(normEngine(settings.engine)==='inkling' && d.downloaded && !d.downloading){
+    // v0.7.13-guia: o modelo do Assistente Guia UFV é a voz leve (~200 MB) —
+    // carrega sozinho, sem exigir clique.
+    st.textContent='Carregando o modelo do Assistente Guia UFV (voz leve, ~200 MB)…';
+    if(!autoLoadTried){autoLoadTried=true;
+      try{await fetch(ufvaiVoiceBase+'/api/local/load?engine=inkling',{method:'POST'});}catch(e){}}
+    localPollTimer=setTimeout(checkLocalModel,1500);return;}
   if(d.downloaded){st.textContent='Modelo no disco — falta carregar (~9 GB de RAM).';
     dl.style.display='none';ld.style.display='';ld.disabled=false;
     localPollTimer=setTimeout(checkLocalModel,6000);return;}
-  st.textContent='O modelo local ainda não foi baixado (4,1 GB). Baixe para conversar 100% nesta máquina.';
+  st.textContent='O modelo de voz local ainda não foi baixado. Baixe para conversar 100% nesta máquina.';
   dl.textContent='Baixar modelo (4,1 GB)';
   localPollTimer=setTimeout(checkLocalModel,6000);}
 document.getElementById('localDownloadBtn').onclick=async()=>{
   const dl=document.getElementById('localDownloadBtn');dl.disabled=true;dl.textContent='Baixando…';
-  try{await fetch(ufvaiVoiceBase+'/api/local/download',{method:'POST'});}catch(e){}
+  try{await fetch(ufvaiVoiceBase+'/api/local/download?engine='+encodeURIComponent(settings.engine),{method:'POST'});}catch(e){}
   checkLocalModel();};
 document.getElementById('localLoadBtn').onclick=async()=>{
   const ld=document.getElementById('localLoadBtn');ld.disabled=true;ld.textContent='Carregando…';
-  try{await fetch(ufvaiVoiceBase+'/api/local/load',{method:'POST'});}catch(e){}
+  try{await fetch(ufvaiVoiceBase+'/api/local/load?engine='+encodeURIComponent(settings.engine),{method:'POST'});}catch(e){}
   checkLocalModel();};
 
 /* ── conexão WebSocket ──────────────────────────────────────────────── */
+/* v0.7.13-guia: o Assistente Guia UFV só funciona com a VPN da UFV.
+   Sem VPN: avisa, pede para conectar e leva à tela de conexão (app UFVAI). */
+function vpnConnectUrl(){
+  try{
+    var p=location.pathname||'';
+    var m=p.match(/^(.*\/proxy\/)\d+(\/|$)/);
+    if(m)return m[1]+'8001/?vpn=1';
+    if(location.protocol==='http:'||location.protocol==='https:')
+      return location.protocol+'//'+location.hostname+':8001/?vpn=1';
+  }catch(e){}
+  return '/proxy/8001/?vpn=1';
+}
 async function connect(){
   if(connected)return;
+  if(normEngine(settings.engine)==='inkling'){
+    let vpnOk=false;
+    try{vpnOk=!!(await (await fetch(ufvaiVoiceBase+'/api/vpn/status',{cache:'no-store'})).json()).connected;}catch(e){vpnOk=false;}
+    if(!vpnOk){
+      setConn('offline','VPN desconectada');
+      stateEl.textContent='A VPN da UFV está desconectada — conecte para falar com o Assistente Guia UFV.';
+      log('sys','⚠️ A VPN da UFV não está conectada. Abrindo a tela de conexão da VPN do UFVAI…');
+      setTimeout(()=>{location.href=vpnConnectUrl();},1500);
+      return;
+    }
+    try{
+      const stg=await (await fetch(ufvaiVoiceBase+'/api/guia/status',{cache:'no-store'})).json();
+      if(stg && !stg.configured)
+        log('sys','⚠️ Token de acesso do Assistente Guia UFV não configurado — informe em /voz/start (link "informar" no card do Assistente Guia UFV).');
+    }catch(e){}
+  }
   /* v0.7.13 (sem bump): com o motor local escolhido, confere o modelo ANTES
      de abrir o WebSocket — se não estiver carregado, mostra o painel de
      baixar/carregar na hora (nada de microfone/Gemini por engano). */
-  if(normEngine(settings.engine)==='lfm3'){
+  if(isLocalEngine(settings.engine)){
     let pronto=false;
-    try{const st=await(await fetch(ufvaiVoiceBase+'/api/local/status')).json(); pronto=!!st.loaded;}
+    try{const st=await(await fetch(ufvaiVoiceBase+'/api/local/status?engine='+encodeURIComponent(settings.engine))).json(); pronto=!!st.loaded;}
     catch(e){pronto=false;}
     if(!pronto){showLocalModelPanel();return;}
   }
   const proto=location.protocol==='https:'?'wss':'ws';
   setConn('connecting','Conectando');
-  stateEl.textContent=normEngine(settings.engine)==='lfm3'?'Conectando ao LFM3 local…':'Conectando…';
+  stateEl.textContent=isLocalEngine(settings.engine)?'Conectando ao LFM3 local…':'Conectando…';
   const qs=settingsQuery();
   ws=new WebSocket(`${proto}://${location.host}${ufvaiVoiceBase}/ws/live${qs?'?'+qs:''}`);
   ws.onopen=async()=>{
@@ -993,9 +1039,9 @@ async function connect(){
     const _engine=normEngine(settings.engine);
     try{ws.send(JSON.stringify(Object.assign({type:'settings'},{
       engine:_engine,
-      model:_engine==='lfm3'?'lfm3-omni-2b':settings.model,
-      voice:_engine==='lfm3'?localGender():(settings.voice==='__custom__'?settings.voiceCustom:settings.voice),
-      gender:_engine==='lfm3'?localGender():undefined,
+      model:isLocalEngine(_engine)?(_engine==='mercurio'?'mercurio-chat':(_engine==='inkling'?'inkling-2-mini':'lfm3-omni-2b')):settings.model,
+      voice:isLocalEngine(_engine)?localGender():(settings.voice==='__custom__'?settings.voiceCustom:settings.voice),
+      gender:isLocalEngine(_engine)?localGender():undefined,
       tone:settings.tone,accent:settings.accent,grill:settings.grill,
       lang:effectiveLangCode(),thinking:settings.thinking})));}catch(e){}
     connected=true;setConn('online','Conectado');
@@ -1009,7 +1055,7 @@ async function connect(){
   ws.onmessage=ev=>{const m=JSON.parse(ev.data);
     if(m.type==='ready'){stateEl.textContent='Conectado. Pode falar.';
       if(m.settings){const s=m.settings;
-        log('sys','Ajustes ativos: '+(m.engine==='lfm3'?'LFM3 local · ':'Gemini · ')+s.model+' · voz '+s.voice+' · grill-me '+s.grill+
+        log('sys','Ajustes ativos: '+(m.engine==='mercurio'?'Mercurio · ':(m.engine==='inkling'?'Guia UFV · ':(m.engine==='lfm3'?'LFM3 local · ':'Gemini · ')))+(m.engine==='inkling'?'modelo UFV':s.model)+' · voz '+s.voice+' · grill-me '+s.grill+
           ' · idioma '+(s.lang||'—')+' · raciocínio '+s.thinking);}}
     else if(m.type==='audio'){playPCM(m.data);}
     else if(m.type==='transcript'){

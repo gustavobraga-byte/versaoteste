@@ -6731,6 +6731,13 @@ def create_wrapper_html(
 
   window.openVpn = function(){ show(OV, true); refresh(); };
   window.closeVpn = function(){ show(OV, false); if (poll){ clearInterval(poll); poll = null; } };
+  // v0.7.13-guia: link direto para a tela de conexão da VPN (?vpn=1) —
+  // usado pela conversa ao vivo do Assistente Guia UFV quando a VPN caiu.
+  try {
+    if (new URLSearchParams(location.search).get("vpn") === "1") {
+      setTimeout(function(){ try { window.openVpn(); } catch(e){} }, 350);
+    }
+  } catch(e){}
 
   window.vpnAnswer = function(choice){
     try { localStorage.setItem("ufvai_vpn_answered", choice); } catch(e){}

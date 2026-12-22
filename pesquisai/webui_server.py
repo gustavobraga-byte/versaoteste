@@ -511,7 +511,10 @@ class _Handler(BaseHTTPRequestHandler):
             while True:
                 readable, _, _ = _select.select([client, upstream], [], [], 60)
                 if not readable:
-                    break
+                    # v0.7.13-voz-fix: o timeout do select NÃO é fim de sessão —
+                    # sem tráfego por 60 s (usuário em silêncio) o túnel antes
+                    # fechava o WebSocket ("Desconectado" no meio da conversa).
+                    continue
                 for sock in readable:
                     try:
                         data = sock.recv(65536)
@@ -667,6 +670,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._static("index.html")
             return
         if path.startswith("/voz"):
+            # v0.7.13-voz-fix: o proxy precisa repassar a QUERY (?engine=inkling,
+            # ?voice=... etc.) ao servidor de voz. Sem isso, /voz/api/local/load
+            # ?engine=inkling virava load do LFM3 (padrão) e a conversa ao vivo
+            # ficava presa no modelo pesado (4,2 GB, minutos para carregar).
+            if parsed.query:
+                path = path + "?" + parsed.query
             if (self.headers.get("Upgrade") or "").lower() == "websocket":
                 self._voice_ws_tunnel(path)
             else:
@@ -719,6 +728,9 @@ class _Handler(BaseHTTPRequestHandler):
             # _voice_proxy tentava ler o mesmo corpo novamente: o servidor
             # de voz recebia JSON vazio (422) e o gateway travava aguardando
             # bytes já consumidos. O proxy lê o corpo cru uma única vez.
+            # v0.7.13-voz-fix: repassa também a query (?engine=...).
+            if parsed.query:
+                path = path + "?" + parsed.query
             self._voice_proxy(path, "POST")
             return
         body = self._read_body()

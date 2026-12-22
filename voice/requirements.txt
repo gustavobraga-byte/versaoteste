@@ -30,3 +30,8 @@ openpyxl>=3.1
 xlrd>=2.0
 # Opcional: markitdown amplia ainda mais os formatos; OCR de imagem usa o
 # binário tesseract (não é dependência Python).
+
+# v0.7.13-voz-leve — voz leve da conversa ao vivo (substitui o LFM3 4,2 GB):
+# ASR faster-whisper (CTranslate2) e TTS Piper (VITS).
+faster-whisper>=1.2
+piper-tts>=1.9

@@ -30,6 +30,7 @@ import math
 import os
 import re
 import time
+import urllib.request
 import uuid
 import wave
 from array import array
@@ -61,7 +62,7 @@ PEDACO_AUDIO_BYTES = 9_600     # 200 ms de PCM16 a 24 kHz
 # ── Limites do turno local ───────────────────────────────────────────────
 HISTORICO_MAX = 12             # últimas 12 mensagens enviadas ao modelo
 FALA_MAX_CHARS = 1_200         # teto do texto sintetizado por turno
-PEDACO_FALA_CHARS = 240        # tamanho-alvo de cada pedaço falado
+PEDACO_FALA_CHARS = 140        # v0.7.13-voz-latencia: pedaços menores (era 240) — primeiro áudio antes
 MAX_CADEIA_FERRAMENTAS = 2     # resultados de ferramenta que voltam ao modelo
 JANELA_ECO_SEGUNDOS = 6.0      # ignora o texto repetido pela tela
 
@@ -116,6 +117,64 @@ ADENDO_LOCAL = (
     "DEPOIS de apresentar o ajuste e de ouvir a aprovação.\n"
 )
 
+ADENDO_INKLING = (
+    "\n\n=== CONVERSA AO VIVO — PROTOCOLO DE RESPOSTA (Assistente Guia UFV, sem function calling nativo) ===\n"
+    "Um programa lê a sua resposta e envia o texto de 'fala' para a síntese de voz. Devolva SEMPRE UM único "
+    "objeto JSON válido, sem nada antes ou depois e sem cercas markdown:\n"
+    '{"fala": "<texto que será falado em voz alta>", "ferramenta": {"nome": "<ferramenta>", "args": {...}} | null}\n'
+    "REGRA DE OURO: se o JSON não for válido ou vier cortado, nada é falado e nada é executado. "
+    "Feche todas as aspas e chaves.\n\n"
+    "Campo 'fala' (obrigatório):\n"
+    "- É exatamente o que a voz vai pronunciar: português brasileiro, 1 a 3 frases curtas, tom de conversa "
+    "falada; sem markdown, sem listas, sem emoji, sem as marcas <<<COMANDO_UFVAI>>>.\n"
+    "- No máximo UMA pergunta por turno.\n"
+    "- O texto completo do COMANDO nunca vai aqui: vai no argumento 'comando' da ferramenta.\n\n"
+    "Campo 'ferramenta': null quando não for necessário; senão, exatamente UMA das ferramentas abaixo.\n"
+    "FERRAMENTAS (nome → args → quando usar):\n"
+    '  listar_modelos → {} → para obter os modelos disponíveis e perguntar ao usuário qual deles executa o COMANDO '
+    "(cite os gratuitos primeiro).\n"
+    '  apresentar_comando → {"comando": "<texto completo do COMANDO>"} → quando o COMANDO estiver pronto ou '
+    "revisado; mostra na tela. Depois pergunte por voz se está aprovado.\n"
+    '  executar_comando → {"comando": "<texto completo>", "modelo": {"id": "...", "providerID": "...", "name": "..."}} '
+    "→ SOMENTE depois de o COMANDO ter sido apresentado e de o usuário ter respondido SIM por voz ou texto.\n"
+    "  consultar_andamento → {} → quando o usuário perguntar como está a execução.\n"
+    '  enfileirar_ajuste → {"comando": "<COMANDO revisado>"} → SOMENTE depois de repetir o ajuste por voz e '
+    "ouvir a aprovação do usuário.\n"
+    '  consultar_ufvai → {"pergunta": "<pedido completo>"} → somente se o usuário pedir para executar uma '
+    "pesquisa agora, sem montar COMANDO.\n"
+    '  solicitar_arquivo → {"motivo": "<frase curta>"} → quando precisar de um arquivo/texto que não dá para falar '
+    '(planilha, documento, tabela, lista). Abre os botões "Subir arquivo" e "Colar texto" na tela.\n'
+    '  verificar_sessao_voz → {} → para verificar a sessão de voz em andamento.\n'
+    '  escolher_sessao_voz → {"acao": "monitorar" | "nova"} → depois de perguntar ao usuário se quer MONITORAR a '
+    "sessão de voz corrente ou INICIAR UMA NOVA, conforme a resposta dele.\n\n"
+    "O texto do COMANDO já apresentado fica em 'comando_atual' no bloco ESTADO ATUAL DA SESSÃO: use esse "
+    "texto exatamente como argumento 'comando' de executar_comando e de enfileirar_ajuste.\n\n"
+    "MENSAGENS AUTOMÁTICAS DO SISTEMA (não são fala do usuário):\n"
+    "- '[RESULTADO DA FERRAMENTA ... — não é fala do usuário]' → siga o fluxo usando apenas esses dados; "
+    "responda em uma frase curta.\n"
+    "- '[ATUALIZAÇÃO AUTOMÁTICA DO MOTOR UFVAI ...]' → narre em UMA frase só o que o texto informar; nunca "
+    "invente progresso, números ou resultados.\n"
+    "- Mensagem sobre SESSÃO DE VOZ CORRENTE → faça a pergunta da regra 14 e espere a resposta antes de chamar "
+    "escolher_sessao_voz.\n\n"
+    "O QUE O UFVAI FAZ (use para montar o melhor COMANDO):\n"
+    "- Agente de pesquisa científica da UFV (UFVAI/PesquisAI). Dados oficiais do Brasil: IBGE/SIDRA (demografia, "
+    "PIB, PNAD), OpenDataSUS (saúde), dados-brasil (BCB, TSE, INPE, ANA, ANTT, INEP...), agrobr (agricultura: PAM, "
+    "CONAB, ComexStat, crédito rural, queimadas, CAR, clima), BR-DWGD (clima), além de APIs públicas.\n"
+    "- Literatura: meta-search-br (PubMed, SciELO, LILACS, BDTD, OpenAlex, arXiv, bioRxiv/medRxiv), paper-lookup, "
+    "literature-review e citation-management (validação de DOI/ISBN obrigatória).\n"
+    "- Análise e documentos: exploratory-data-analysis, statistical-analysis, analise-qualitativa, "
+    "scientific-visualization, ufv-abnt, pdf, docx, pptx, xlsx; memória persistente e busca na web.\n"
+    "- Regras de integridade que devem entrar no COMANDO: não inventar dados, estatísticas nem referências; validar "
+    "toda referência com DOI/ISBN/URL; usar os marcadores [DADO CONFIRMADO], [ESTIMATIVA FUNDAMENTADA] e "
+    "[SEM DADOS SUFICIENTES]; e, se houver seres humanos (entrevistas, questionários), lembrar da aprovação pelo CEP.\n"
+    "- Checklist do COMANDO (adaptado ao que foi pedido): (1) contexto e objetivo; (2) entrega e formato/normas; "
+    "(3) recorte (período, local, população); (4) dados e arquivos que o usuário já tem; (5) fontes/skills "
+    "recomendadas; (6) estrutura do conteúdo esperado; (7) exigências de integridade; (8) passo a passo; "
+    "(9) critérios de aceitação.\n"
+    "Antes de montar o COMANDO, se faltar algo essencial (objetivo, entrega, recorte, dados, normas), pergunte "
+    "UMA coisa por vez.\n"
+)
+
 
 # ── Estado do modelo local (mesmo contrato de /api/local/status) ─────────
 def _pesos_locais() -> bool:
@@ -139,7 +198,11 @@ def status_local(engine) -> dict:
         import server as _servidor
 
         dl = dict(getattr(_servidor, "_DL_STATE", {}) or {})
-        baixado = bool(_servidor._model_weights_present())
+        if type(engine).__name__ == "LeveVoiceEngine":
+            from engine_leve import models_present as _leve_present
+            baixado = bool(_leve_present())
+        else:
+            baixado = bool(_servidor._model_weights_present())
     except Exception as exc:  # noqa: BLE001 — servidor isolado ou em teste
         logger.debug("Status do download indisponível (%s); usando checagem local.", exc)
         baixado = _pesos_locais()
@@ -180,12 +243,16 @@ class EnergyVAD:
     """
 
     def __init__(self, taxa: int = TAXA_ENTRADA, limiar: float | None = None,
-                 silencio_ms: float = 700.0, fala_min_ms: float = 300.0,
+                 silencio_ms: float | None = None, fala_min_ms: float = 300.0,
                  preroll_ms: float = 250.0, inicio_quadros: int = 3,
                  max_ms: float = 30_000.0):
         self.taxa = int(taxa)
         if limiar is None:
             limiar = float(os.environ.get("UFVAI_VOZ_VAD_LIMIAR", "0.02"))
+        if silencio_ms is None:
+            # v0.7.13-voz-latencia: 700 ms → 450 ms (menos espera depois da
+            # última sílaba; o VAD do Whisper ainda filtra o silêncio restante).
+            silencio_ms = float(os.environ.get("UFVAI_VOZ_VAD_SILENCIO_MS", "450"))
         self.limiar = float(limiar)
         self.silencio_ms = float(silencio_ms)
         self.fala_min_ms = float(fala_min_ms)
@@ -551,8 +618,14 @@ class LocalLiveSession(LiveSession):
             websocket, api_key=api_key or "", model=model,
             options=_opcoes_lfm3(options),
         )
-        self.engine = "lfm3"
-        self.engine_local = VoiceEngine.get()
+        self.engine = str(self.options.get("engine") or "lfm3")
+        if self.engine in ("mercurio", "inkling"):
+            # v0.7.13-voz-leve: cérebro no gateway Mercurio/Inkling e voz na
+            # pilha leve (faster-whisper base + Piper ~200 MB, sem LFM3).
+            from engine_leve import LeveVoiceEngine
+            self.engine_local = LeveVoiceEngine.get()
+        else:
+            self.engine_local = VoiceEngine.get()
         self._adapter = LocalSessionAdapter(self)
         self._vad = EnergyVAD()
         self._fila_turnos: asyncio.Queue = asyncio.Queue()
@@ -563,7 +636,8 @@ class LocalLiveSession(LiveSession):
         self._profundidade_atual = 0
         self._ultimo_texto: tuple[str, float] | None = None
         self._system_prompt = (
-            build_system_instruction(self.options) + ADENDO_LOCAL
+            build_system_instruction(self.options)
+            + (ADENDO_INKLING if self.engine == "inkling" else ADENDO_LOCAL)
         )
         logger.info(
             "Sessão local pronta: modelo=%s gênero=%s idioma=%s",
@@ -593,7 +667,7 @@ class LocalLiveSession(LiveSession):
             await self._send_json({
                 "type": "ready",
                 "model": self.model,
-                "engine": "lfm3",
+                "engine": self.engine,
                 # Mesmas chaves do `ready` do Gemini — o painel de ajustes e a
                 # transcrição da página não mudam entre os motores.
                 "settings": {
@@ -812,8 +886,12 @@ class LocalLiveSession(LiveSession):
         if ferramenta is None and origem in ("texto", "voz"):
             ferramenta = self._ferramenta_por_regra(texto)
 
-        if origem in ("texto", "voz"):
-            self._historico.append({"role": "user", "content": texto})
+        if origem in ("texto", "voz", "ferramenta"):
+            # v0.7.13-voz-inkling: o resultado da ferramenta FICA no histórico
+            # (ex.: a lista de modelos com id/providerID) — o modelo precisa
+            # dele no turno seguinte. Texto muito longo é cortado.
+            conteudo = texto if len(texto) <= 6000 else texto[:6000] + " […]"
+            self._historico.append({"role": "user", "content": conteudo})
         if fala:
             self._historico.append({"role": "assistant", "content": fala})
         del self._historico[:-HISTORICO_MAX]
@@ -824,11 +902,129 @@ class LocalLiveSession(LiveSession):
             await self._falar(fala)
         await self._send_json({"type": "turn_complete"})
 
+    def _estado_sessao(self) -> str:
+        """Linha de estado injetada no system prompt a cada turno (modo Inkling).
+
+        O modelo sabe se o comando já foi apresentado, se o usuário aprovou e
+        se há anexos — evita chamar executar_comando antes de apresentar e
+        repetir perguntas já respondidas.
+        """
+        try:
+            anexos = len(self.attachments or [])
+        except Exception:  # noqa: BLE001
+            anexos = 0
+        cmd = str(getattr(self, "comando_sem_anexos", "") or "")
+        if len(cmd) > 8000:
+            cmd = cmd[:8000] + " […]"
+        return (
+            "\n\n=== ESTADO ATUAL DA SESSÃO (injetado pelo sistema; não é fala do usuário) ===\n"
+            f"comando_apresentado={'sim' if self.cmd_presented else 'não'} · "
+            f"usuario_aprovou={'sim' if self.user_approved else 'não'} · "
+            f"anexos={anexos} · "
+            f"acompanhando={'sim' if self.motor_sid else 'não'}\n"
+            f"comando_atual: {cmd if cmd else '(vazio)'}\n"
+            "\nLEMBRETE FINAL: responda SOMENTE com o objeto JSON "
+            '{"fala": "...", "ferramenta": {"nome": "...", "args": {...}} | null}, '
+            "sem texto fora do JSON.\n"
+        )
+
     def _chat(self, texto: str) -> str:
+        if self.options.get("engine") in ("mercurio", "inkling"):
+            return self._chat_mercurio(texto)
         return self.engine_local.chat(
             texto, history=self._historico[-HISTORICO_MAX:],
             system_prompt=self._system_prompt,
         )
+
+    def _chat_mercurio(self, texto: str) -> str:
+        """Cérebro no gateway Mercurio (UFV, via VPN) — v0.7.13-voz-mercurio.
+
+        Usa o mesmo prompt de sistema + ADENDO_LOCAL (resposta em JSON
+        ``{"fala": ..., "ferramenta": ...}``) e o mesmo histórico do motor
+        local; o ASR e o TTS continuam no LFM3 local. Se o gateway não
+        responder (VPN/ponte fora), cai para o LFM3 local.
+        """
+        if self.options.get("engine") == "inkling":
+            url = os.environ.get(
+                "UFVAI_LIVE_INKLING_URL",
+                "http://127.0.0.1:11538/v1/chat/completions",
+            )
+            modelo = os.environ.get("UFVAI_LIVE_INKLING_MODEL", "inkling-2-mini")
+            try:
+                max_tokens = int(os.environ.get("UFVAI_LIVE_INKLING_MAX_TOKENS", "2500"))
+            except ValueError:
+                max_tokens = 2500
+            system_prompt = self._system_prompt + self._estado_sessao()
+        else:
+            url = os.environ.get(
+                "UFVAI_LIVE_MERCURIO_URL",
+                "http://127.0.0.1:11537/v1/chat/completions",
+            )
+            modelo = os.environ.get("UFVAI_LIVE_MERCURIO_MODEL", "chat")
+            max_tokens = 700
+            system_prompt = self._system_prompt
+        mensagens: list[dict] = [{"role": "system", "content": system_prompt}]
+        for item in self._historico[-HISTORICO_MAX:]:
+            conteudo = str(item.get("content") or "")
+            if conteudo:
+                mensagens.append({
+                    "role": str(item.get("role") or "user"),
+                    "content": conteudo,
+                })
+        mensagens.append({"role": "user", "content": texto})
+        corpo = {
+            "model": modelo,
+            "messages": mensagens,
+            "max_tokens": max_tokens,
+            "temperature": 0.3 if self.options.get("engine") == "inkling" else 0.5,
+            "stream": False,
+        }
+        if self.options.get("engine") == "inkling":
+            # v0.7.13-voz-inkling: o modelo pequeno às vezes entra em laço de
+            # repetição (JSON inválido) — a penalidade de repetição segura o
+            # formato; o servidor llama.cpp aceita o campo.
+            corpo["repeat_penalty"] = 1.1
+            # Força o objeto JSON (llama.cpp: response_format json_object) —
+            # sem isso o modelo às vezes responde em texto solto.
+            corpo["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(corpo).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                dados = json.loads(resp.read().decode("utf-8", "replace"))
+            conteudo = str(
+                dados["choices"][0]["message"].get("content") or ""
+            ).strip()
+            if conteudo:
+                return conteudo
+            _c = dados["choices"][0]
+            raise ValueError(
+                "resposta vazia do gateway (finish=%s, reasoning=%d chars)"
+                % (_c.get("finish_reason"),
+                   len(_c["message"].get("reasoning_content") or ""))
+            )
+        except Exception as exc:  # noqa: BLE001 — gateway fora → LFM3 local
+            logger.warning(
+                "Mercurio indisponível na conversa ao vivo (%s); usando o LFM3 local.",
+                exc,
+            )
+            try:
+                return self.engine_local.chat(
+                    texto, history=self._historico[-HISTORICO_MAX:],
+                    system_prompt=self._system_prompt,
+                )
+            except Exception:  # noqa: BLE001 — voz leve não tem LLM local
+                return json.dumps({
+                    "fala": (
+                        "Desculpe — não consegui falar com o modelo agora. "
+                        "Verifique a VPN e tente novamente em instantes."
+                    ),
+                    "ferramenta": None,
+                }, ensure_ascii=False)
 
     def _ferramenta_por_regra(self, texto_usuario: str) -> dict | None:
         """Fallback determinístico quando o modelo não pede a ferramenta.
@@ -902,23 +1098,38 @@ class LocalLiveSession(LiveSession):
         interrompe antes de o áudio sair.
         """
         self._falando = True
+        loop = asyncio.get_running_loop()
         try:
-            for pedaco in dividir_para_fala(texto):
+            pedacos = dividir_para_fala(texto)
+            if not pedacos:
+                return
+
+            def _sintetizar_async(pedaco: str):
+                # v0.7.13-voz-latencia: a síntese do PRÓXIMO pedaço começa
+                # enquanto o áudio do atual toca (pipeline) — esconde ~0,5 s
+                # por pedaço da latência percebida.
+                return loop.run_in_executor(None, self._sintetizar, pedaco)
+
+            atual = _sintetizar_async(pedacos[0])
+            for i, pedaco in enumerate(pedacos):
                 if self._closed or self._interromper:
                     logger.info("Fala interrompida antes de sintetizar o pedaço.")
                     return
                 await self._send_json({
                     "type": "transcript", "role": "assistant", "text": pedaco,
                 })
-                loop = asyncio.get_running_loop()
                 try:
-                    wav = await loop.run_in_executor(None, self._sintetizar, pedaco)
+                    wav = await atual
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("Falha no TTS local")
                     await self._send_json({
                         "type": "tool", "name": "lfm3", "status": "blocked",
                         "message": f"⚠️ Não foi possível sintetizar a fala: {exc}",
                     })
+                    wav = None
+                if i + 1 < len(pedacos) and not (self._closed or self._interromper):
+                    atual = _sintetizar_async(pedacos[i + 1])
+                if wav is None:
                     continue
                 if self._closed or self._interromper:
                     logger.info("Fala interrompida durante a síntese (barge-in).")
@@ -961,7 +1172,8 @@ class LocalLiveSession(LiveSession):
 def _opcoes_lfm3(options: dict | None) -> dict:
     """Normaliza as opções para o motor local (modelo e gênero fixos)."""
     bruto = dict(options or {})
-    bruto["engine"] = "lfm3"
+    if bruto.get("engine") not in ("mercurio", "inkling"):
+        bruto["engine"] = "lfm3"
     if "lang" not in bruto and bruto.get("language"):
         bruto["lang"] = bruto["language"]
     genero = bruto.get("gender") or bruto.get("voice")

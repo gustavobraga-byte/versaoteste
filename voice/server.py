@@ -41,6 +41,15 @@ BASE = Path(__file__).resolve().parent
 TMP = BASE / "tmp"
 TMP.mkdir(exist_ok=True)
 
+# v0.7.13-voz-fix: a página e os assets não podem ficar em cache do
+# navegador — um live.html antigo (sem ?engine= nos fetches) prendia a
+# conversa em "Aguardando modelo local".
+_NO_STORE = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
 app = FastAPI(title="UFVAI Voz — LFM3-Omni")
 app.add_middleware(
     CORSMiddleware,
@@ -65,6 +74,7 @@ def load_model_bg():
 
 @app.on_event("startup")
 def startup():
+    _sincronizar_token_guia()
     threading.Thread(target=load_model_bg, daemon=True).start()
 
 
@@ -74,6 +84,7 @@ def ufvai_css():
     return Response(
         (BASE / "static" / "ufvai.css").read_text(encoding="utf-8"),
         media_type="text/css",
+        headers=_NO_STORE,
     )
 
 
@@ -83,6 +94,7 @@ def common_js():
     return Response(
         (BASE / "static" / "common.js").read_text(encoding="utf-8"),
         media_type="application/javascript",
+        headers=_NO_STORE,
     )
 
 
@@ -211,22 +223,159 @@ def gemini_key_save(payload: dict):
     return {"ok": True, "configured": True, "source": "cofre"}
 
 
+# ── Assistente Guia UFV: token de acesso e VPN da UFV (v0.7.13-guia) ────
+# O token é gravado cifrado no cofre do UFVAI (keys_store.json no Drive) e
+# espelhado em ~/.config/ufvai/inkling/token (0600), que a ponte local lê a
+# cada requisição. Assim ele sobrevive ao boot do Colab e nunca aparece em
+# log, config ou nas páginas (só "configurado/não configurado").
+_GUIA_TOKEN_FILE = Path(
+    os.environ.get("UFVAI_INKLING_TOKEN_FILE", "")
+    or (Path.home() / ".config" / "ufvai" / "inkling" / "token")
+)
+_GUIA_STORE_KEY = "inkling"
+
+
+def _token_guia_arquivo() -> str:
+    try:
+        return _GUIA_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _token_guia_cofre() -> str:
+    try:
+        return str(load_encrypted_keys(str(_backup_dir())).get(_GUIA_STORE_KEY, "") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _salvar_token_guia(token: str) -> bool:
+    token = str(token or "").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    if not token:
+        return False
+    ok_file = False
+    try:
+        _GUIA_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _GUIA_TOKEN_FILE.write_text(token, encoding="utf-8")
+        os.chmod(_GUIA_TOKEN_FILE, 0o600)
+        ok_file = True
+    except OSError as exc:
+        logger.warning("Não foi possível gravar o arquivo do token: %s", exc)
+    ok_cofre = False
+    try:
+        store = load_encrypted_keys(str(_backup_dir()))
+        store[_GUIA_STORE_KEY] = token
+        ok_cofre = bool(save_encrypted_keys(str(_backup_dir()), store))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Não foi possível salvar o token no cofre: %s", exc)
+    return ok_file or ok_cofre
+
+
+def _sincronizar_token_guia() -> None:
+    """Após reiniciar o runtime o arquivo 0600 some; restaura do cofre cifrado."""
+    try:
+        if not _token_guia_arquivo():
+            tok = _token_guia_cofre()
+            if tok:
+                _salvar_token_guia(tok)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _vpn_ufv_estado() -> dict:
+    """''connected'' = proxy SOCKS5 da VPN (127.0.0.1:1081) respondendo."""
+    import socket as _socket
+    proxy_ok = False
+    try:
+        with _socket.create_connection(("127.0.0.1", 1081), timeout=1.2):
+            proxy_ok = True
+    except OSError:
+        proxy_ok = False
+    estado = ""
+    try:
+        from pesquisai.vpn import state_path as _vpn_state_path
+        sp = Path(_vpn_state_path())
+        if sp.is_file():
+            import json as _json
+            estado = str((_json.loads(sp.read_text(encoding="utf-8")) or {}).get("state") or "")
+    except Exception:  # noqa: BLE001
+        estado = ""
+    return {
+        "connected": bool(proxy_ok),
+        "state": estado or ("connected" if proxy_ok else "disconnected"),
+        "proxy": "127.0.0.1:1081" if proxy_ok else "",
+    }
+
+
+@app.get("/api/vpn/status")
+def vpn_status():
+    """Estado resumido da VPN da UFV (para o card do Assistente Guia UFV)."""
+    return _vpn_ufv_estado()
+
+
+def _ponte_guia_ok() -> bool:
+    """A ponte local responde sem token local? (modo gateway da UFV / token-url)."""
+    import urllib.request as _urlreq
+    try:
+        with _urlreq.urlopen("http://127.0.0.1:11538/v1/models", timeout=2.0) as resp:
+            return int(getattr(resp, "status", resp.getcode())) == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@app.get("/api/guia/status")
+def guia_status():
+    """Diz se o token do Assistente Guia UFV está configurado (sem revelá-lo).
+
+    ``source``: "arquivo" (0600) · "cofre" (cifrado) · "gateway" (a ponte
+    responde sem token local: gateway da UFV injeta o token no servidor ou a
+    ponte busca o token por VPN, só em memória) · "nenhuma".
+    """
+    tem_local = bool(_token_guia_arquivo() or _token_guia_cofre())
+    fonte = "arquivo" if _token_guia_arquivo() else ("cofre" if _token_guia_cofre() else "nenhuma")
+    gateway = False
+    if not tem_local:
+        gateway = _ponte_guia_ok()
+        if gateway:
+            fonte = "gateway"
+    return {"configured": bool(tem_local or gateway), "source": fonte}
+
+
+@app.post("/api/guia/token")
+def guia_token_save(payload: dict):
+    """Salva o token do Assistente Guia UFV (cofre cifrado + arquivo 0600)."""
+    token = str((payload or {}).get("token") or "").strip()
+    if len(token) < 8:
+        return JSONResponse(
+            {"ok": False, "error": "Cole o token de acesso (Bearer) fornecido pela UFV."},
+            status_code=400,
+        )
+    if not _salvar_token_guia(token):
+        return JSONResponse(
+            {"ok": False, "error": "Não foi possível salvar o token."}, status_code=500
+        )
+    logger.info("Token do Assistente Guia UFV atualizado (%d caracteres).", len(token))
+    return {"ok": True, "configured": True}
+
+
 @app.get("/start", response_class=HTMLResponse)
 def start_page():
     """Página inicial: usuário escolhe Google Live ou LFM local."""
-    return (BASE / "static" / "start.html").read_text(encoding="utf-8")
+    return HTMLResponse((BASE / "static" / "start.html").read_text(encoding="utf-8"), headers=_NO_STORE)
 
 
 @app.get("/local", response_class=HTMLResponse)
 def local_page():
     """Página do LFM local — download do modelo é sob demanda."""
-    return (BASE / "static" / "local.html").read_text(encoding="utf-8")
+    return HTMLResponse((BASE / "static" / "local.html").read_text(encoding="utf-8"), headers=_NO_STORE)
 
 
 @app.get("/key", response_class=HTMLResponse)
 def key_page():
     """Pedido da chave Gemini (mesmo padrão do onboarding do UFVAI)."""
-    return (BASE / "static" / "key.html").read_text(encoding="utf-8")
+    return HTMLResponse((BASE / "static" / "key.html").read_text(encoding="utf-8"), headers=_NO_STORE)
 
 
 def _model_weights_present() -> bool:
@@ -255,34 +404,65 @@ def _model_weights_present() -> bool:
     return False
 
 
+def _engine_obj(engine_name: str = ""):
+    """Motor de voz: ``mercurio``/``inkling`` → voz leve (Whisper+Piper); demais → LFM3."""
+    if str(engine_name or "").strip().lower() in ("mercurio", "inkling"):
+        from engine_leve import LeveVoiceEngine
+        return LeveVoiceEngine.get()
+    return engine
+
+
+def _pesos_presentes(engine_name: str = "") -> bool:
+    if str(engine_name or "").strip().lower() in ("mercurio", "inkling"):
+        try:
+            from engine_leve import models_present
+            return bool(models_present())
+        except Exception:  # noqa: BLE001
+            return False
+    return _model_weights_present()
+
+
 @app.get("/api/local/status")
-def local_status():
-    """Estado do modelo local para a UI: baixado / carregando / pronto."""
+def local_status(engine: str = ""):
+    """Estado do modelo de voz local: baixado / carregando / pronto."""
+    # v0.7.13-voz-fix: sem ?engine= assume a voz leve (mesma regra do load);
+    # uma aba antiga sem query não deve ver o estado do LFM3.
+    if not str(engine or "").strip():
+        engine = "inkling"
+    eng = _engine_obj(engine)
     return {
-        "downloaded": _model_weights_present(),
-        "loaded": engine.loaded,
-        "loading": engine.loading,
+        "downloaded": _pesos_presentes(engine),
+        "loaded": eng.loaded,
+        "loading": eng.loading,
         "downloading": _DL_STATE["running"],
         "percent": _DL_STATE["percent"],
         "progress": _DL_STATE["message"],
-        "error": engine.error or _DL_STATE.get("error") or None,
+        "error": eng.error or _DL_STATE.get("error") or None,
+        "engine": str(engine or "lfm3"),
     }
 
 
 @app.post("/api/local/download")
-def local_download():
-    """Baixa o modelo LFM3-Omni-2B apenas quando o usuário pede."""
+def local_download(engine: str = ""):
+    """Baixa o modelo local (LFM3 ou voz leve, conforme o motor) quando o usuário pede."""
     if _DL_STATE["running"]:
         return {"ok": False, "error": "download já em andamento"}
-    threading.Thread(target=_download_model_bg, daemon=True).start()
+    alvo = _download_leve_bg if str(engine or "").strip().lower() in ("mercurio", "inkling") else _download_model_bg
+    threading.Thread(target=alvo, daemon=True).start()
     return {"ok": True, "started": True}
 
 
 @app.post("/api/local/load")
-def local_load():
+def local_load(engine: str = ""):
     """Carrega o modelo na memória quando o usuário pede."""
-    if not engine.loaded and not engine.loading:
-        threading.Thread(target=engine.load, daemon=True).start()
+    # v0.7.13-voz-fix: chamada SEM ?engine= (ex.: aba antiga em cache) nunca
+    # deve carregar o LFM3 (~9,5 GB de RAM em 12 GB) por acidente — assume a
+    # voz leve (Inkling: ~200 MB).
+    if not str(engine or "").strip():
+        engine = "inkling"
+    eng = _engine_obj(engine)
+    if not eng.loaded and not eng.loading:
+        threading.Thread(target=eng.load, daemon=True).start()
     return {"ok": True}
 
 
@@ -356,9 +536,34 @@ def _download_model_bg():
         _DL_STATE["running"] = False
 
 
+def _download_leve_bg():
+    """Baixa a voz leve (faster-whisper base + Piper) e carrega."""
+    _DL_STATE.update(
+        running=True, percent=0,
+        message="Baixando voz leve (faster-whisper + Piper, ~200 MB)…",
+        error=None,
+    )
+    try:
+        from engine_leve import LeveVoiceEngine, download
+
+        if not download():
+            raise RuntimeError("download incompleto")
+        _DL_STATE.update(percent=100, message="Voz leve baixada. Carregando…")
+        eng = LeveVoiceEngine.get()
+        eng.load()
+        if eng.error:
+            _DL_STATE["error"] = eng.error
+    except Exception as exc:  # noqa: BLE001
+        _DL_STATE["error"] = str(exc)
+        _DL_STATE["message"] = f"Erro: {exc}"
+        logger.exception("Falha no download da voz leve")
+    finally:
+        _DL_STATE["running"] = False
+
+
 @app.get("/live", response_class=HTMLResponse)
 def live_page():
-    return (BASE / "static" / "live.html").read_text(encoding="utf-8")
+    return HTMLResponse((BASE / "static" / "live.html").read_text(encoding="utf-8"), headers=_NO_STORE)
 
 
 @app.websocket("/ws/live")
@@ -387,9 +592,11 @@ async def live_ws(ws: WebSocket):
         "Opções recebidas (query=%s, via mensagem=%s): %s",
         dict(ws.query_params), by_message, raw,
     )
-    if options.get("engine") == "lfm3":
+    if options.get("engine") in ("lfm3", "mercurio", "inkling"):
         # v0.7.13 (sem bump): o motor local NÃO precisa de chave do Gemini —
         # tudo roda na máquina (ASR, chat e TTS do LFM3-Omni).
+        # v0.7.13-voz-mercurio: `mercurio` usa a mesma pilha local (LFM3 para
+        # ASR/TTS), mas o cérebro da conversa é o gateway Mercurio da UFV.
         session = LocalLiveSession(ws, api_key="", options=options)
         await session.run()
         return
@@ -415,7 +622,7 @@ async def live_ws(ws: WebSocket):
 @app.get("/", response_class=HTMLResponse)
 def index():
     """Raiz = seletor de motor (Google Live ou LFM local)."""
-    return (BASE / "static" / "start.html").read_text(encoding="utf-8")
+    return HTMLResponse((BASE / "static" / "start.html").read_text(encoding="utf-8"), headers=_NO_STORE)
 
 
 @app.get("/api/status")
