@@ -60,7 +60,7 @@ TAXA_SAIDA = 24_000            # PCM16 mono para o navegador
 PEDACO_AUDIO_BYTES = 9_600     # 200 ms de PCM16 a 24 kHz
 
 # ── Limites do turno local ───────────────────────────────────────────────
-HISTORICO_MAX = 12             # últimas 12 mensagens enviadas ao modelo
+HISTORICO_MAX = 30             # v0.7.13-voz-fix: era 12 — com 6 rodadas o início sumia (modelo "se perdia")
 FALA_MAX_CHARS = 1_200         # teto do texto sintetizado por turno
 PEDACO_FALA_CHARS = 140        # v0.7.13-voz-latencia: pedaços menores (era 240) — primeiro áudio antes
 MAX_CADEIA_FERRAMENTAS = 2     # resultados de ferramenta que voltam ao modelo
@@ -173,6 +173,10 @@ ADENDO_INKLING = (
     "(9) critérios de aceitação.\n"
     "Antes de montar o COMANDO, se faltar algo essencial (objetivo, entrega, recorte, dados, normas), pergunte "
     "UMA coisa por vez.\n"
+    "QUANDO FOR MONTAR O COMANDO (chamar apresentar_comando): a sua 'fala' deve PRIMEIRO avisar que já tem tudo, "
+    "por exemplo: \"Tenho tudo que preciso. Aguarde alguns segundos para montar o melhor comando para você revisar.\" "
+    "Depois, no mesmo JSON, vem a ferramenta apresentar_comando com o comando completo. "
+    "Não use esse aviso nos outros turnos.\n"
 )
 
 
@@ -471,6 +475,34 @@ def _limpar_para_fala(texto: str) -> str:
     limpo = re.sub(r"[`*_#>]", " ", limpo)
     limpo = re.sub(r"\s+", " ", limpo).strip()
     return limpo[:FALA_MAX_CHARS]
+
+
+def _fala_do_json_parcial(txt: str) -> str | None:
+    """Valor de "fala" de um JSON ainda em construção (streaming).
+
+    Devolve a fala assim que a string fecha; None enquanto não fechou.
+    """
+    import re as _re
+    m = _re.search(r'"fala"\s*:\s*"', str(txt or ""))
+    if not m:
+        return None
+    start = m.end()
+    i = start
+    escape = False
+    while i < len(txt):
+        ch = txt[i]
+        if escape:
+            escape = False
+        elif ch == "\\":
+            escape = True
+        elif ch == '"':
+            bruto = '"' + txt[start:i] + '"'
+            try:
+                return json.loads(bruto)
+            except Exception:  # noqa: BLE001
+                return txt[start:i]
+        i += 1
+    return None
 
 
 def parse_resposta(texto: str) -> tuple[str, dict | None, str]:
@@ -884,7 +916,22 @@ class LocalLiveSession(LiveSession):
         self._interromper = False
         self._profundidade_atual = profundidade
         loop = asyncio.get_running_loop()
-        resposta = await loop.run_in_executor(None, self._chat, texto)
+        # v0.7.13-voz-fix: a fala do JSON é pronunciada assim que o stream a
+        # fecha — esconde o tempo de montar o comando (que vem depois no JSON).
+        falado: list[str] = []
+
+        def _on_fala(fala: str) -> None:
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._falar(str(fala)), loop)
+                fut.result(timeout=90)
+                falado.append(str(fala))
+            except Exception:  # noqa: BLE001
+                pass
+
+        if self.options.get("engine") == "inkling":
+            resposta = await loop.run_in_executor(None, self._chat, texto, _on_fala)
+        else:
+            resposta = await loop.run_in_executor(None, self._chat, texto)
         fala, ferramenta, _comando = parse_resposta(resposta)
         if ferramenta is None and origem in ("texto", "voz"):
             ferramenta = self._ferramenta_por_regra(texto)
@@ -901,7 +948,7 @@ class LocalLiveSession(LiveSession):
 
         if ferramenta is not None:
             await self._chamar_ferramenta(ferramenta)
-        if fala:
+        if fala and fala not in falado:
             await self._falar(fala)
         await self._send_json({"type": "turn_complete"})
 
@@ -931,15 +978,15 @@ class LocalLiveSession(LiveSession):
             "sem texto fora do JSON.\n"
         )
 
-    def _chat(self, texto: str) -> str:
+    def _chat(self, texto: str, on_fala=None) -> str:
         if self.options.get("engine") in ("mercurio", "inkling"):
-            return self._chat_mercurio(texto)
+            return self._chat_mercurio(texto, on_fala=on_fala)
         return self.engine_local.chat(
             texto, history=self._historico[-HISTORICO_MAX:],
             system_prompt=self._system_prompt,
         )
 
-    def _chat_mercurio(self, texto: str) -> str:
+    def _chat_mercurio(self, texto: str, on_fala=None) -> str:
         """Cérebro no gateway Mercurio (UFV, via VPN) — v0.7.13-voz-mercurio.
 
         Usa o mesmo prompt de sistema + ADENDO_LOCAL (resposta em JSON
@@ -980,7 +1027,7 @@ class LocalLiveSession(LiveSession):
             "messages": mensagens,
             "max_tokens": max_tokens,
             "temperature": 0.3 if self.options.get("engine") == "inkling" else 0.5,
-            "stream": False,
+            "stream": self.options.get("engine") == "inkling",
         }
         if self.options.get("engine") == "inkling":
             # v0.7.13-voz-inkling: o modelo pequeno às vezes entra em laço de
@@ -997,6 +1044,37 @@ class LocalLiveSession(LiveSession):
             method="POST",
         )
         try:
+            if corpo.get("stream"):
+                # v0.7.13-voz-fix: SSE — a fala sai assim que fecha no JSON
+                acumulado: list[str] = []
+                _fala_ja = ""
+                with urllib.request.urlopen(req, timeout=240) as resp:
+                    for bruto in resp:
+                        linha = bruto.decode("utf-8", "replace").strip()
+                        if not linha.startswith("data:"):
+                            continue
+                        payload = linha[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(payload)
+                        except ValueError:
+                            continue
+                        escolha = (obj.get("choices") or [{}])[0]
+                        delta = escolha.get("delta") or {}
+                        pedaco = delta.get("content") or ""
+                        if not pedaco:
+                            continue
+                        acumulado.append(pedaco)
+                        if on_fala is not None and not _fala_ja:
+                            fala = _fala_do_json_parcial("".join(acumulado))
+                            if fala:
+                                _fala_ja = fala
+                                on_fala(fala)
+                conteudo = "".join(acumulado).strip()
+                if conteudo:
+                    return conteudo
+                raise ValueError("stream vazio do gateway")
             with urllib.request.urlopen(req, timeout=120) as resp:
                 dados = json.loads(resp.read().decode("utf-8", "replace"))
             conteudo = str(

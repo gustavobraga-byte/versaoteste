@@ -576,16 +576,13 @@ def normalize_message(row: dict) -> dict:
 def messages(sid: str, limit: int = 200) -> list[dict]:
     """Mensagens da sessão em ordem cronológica (antiga → nova).
 
-    O motor entrega a página mais recente primeiro; com ``order=asc`` as
-    páginas vêm em ordem cronológica. Percorremos o cursor até ter o limite
-    pedido (o histórico antigo continua acessível pela rolagem do terminal).
-
-    v0.7.13 (sem bump): o cursor do motor NÃO pode ser combinado com
-    ``order`` (``Cursor cannot be combined with order``, HTTP 400) — a
-    paginação parava na primeira página (50 mensagens) e o histórico longo
-    sumia da interface e da exportação. A primeira página usa
-    ``order=asc``; as seguintes, apenas ``cursor`` (que já codifica a ordem),
-    exatamente como ``ocweb.aggregate_message_pages``.
+    v0.7.13-voz-fix: a paginação começa pela MAIS RECENTE (``order=desc``) e
+    para ao atingir ``limit``. Antes começava por ``order=asc`` e parava no
+    limite — em sessões com mais de ``limit`` mensagens (ex.: restauração de
+    conversa longa) voltavam as mais ANTIGAS e as **últimas mensagens
+    sumiam**. O cursor do motor continua não sendo combinado com ``order``
+    (o cursor já codifica a direção), e o resultado é ordenado antiga→nova
+    no fim.
     """
     rows: list[dict] = []
     seen: set[str] = set()
@@ -594,7 +591,7 @@ def messages(sid: str, limit: int = 200) -> list[dict]:
         if cursor:
             path = f"/api/session/{sid}/message?cursor=" + quote(cursor, safe="")
         else:
-            path = f"/api/session/{sid}/message?order=asc"
+            path = f"/api/session/{sid}/message?order=desc"
         data = engine_json(path, timeout=25)
         if not isinstance(data, dict):
             break

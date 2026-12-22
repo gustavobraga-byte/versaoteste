@@ -16,6 +16,7 @@
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:1.3rem; }
   .c { padding:1.7rem 1.5rem; display:flex; flex-direction:column; position:relative; }
   .c .ic { width:52px; height:52px; color:var(--accent); margin-bottom:1rem; }
+  .c .ic svg { width:100%; height:100%; display:block; }
   .c.local .ic { color:#7dd3fc; }
   .c.guia .ic { color:#c4b5fd; }
   .c h2 { font-size:1.1rem; margin-bottom:.55rem; }
@@ -157,9 +158,12 @@ function vpnConnectUrl(){
   try{
     const p = location.pathname || '';
     const m = p.match(/^(.*\/proxy\/)\d+(\/|$)/);
-    if(m) return m[1] + '8001/?vpn=1';
+    if(m) return m[1] + '8001/?vpn=1';                 // proxy por caminho: /proxy/8003/...
+    const h = location.hostname || '';
+    const mh = h.match(/^\d+(-.*)$/);                   // proxy do Colab por host: 8003-xxxx.prod.colab.dev
+    if(mh) return location.protocol + '//8001' + mh[1] + '/?vpn=1';
     if(location.protocol === 'http:' || location.protocol === 'https:'){
-      return location.protocol + '//' + location.hostname + ':8001/?vpn=1';
+      return location.protocol + '//' + h + ':8001/?vpn=1';   // local: mesma máquina, porta 8001
     }
   }catch(e){}
   return '/proxy/8001/?vpn=1';
@@ -238,17 +242,25 @@ document.getElementById('tokInput').addEventListener('keydown',e=>{
 
 /* Clique no card do Guia UFV: exige VPN conectada; se não estiver, pede
    para conectar e redireciona para a tela de conexão da VPN. */
+let guiaAutoTimer=null;
 async function guiaClick(){
   let ok=false;
   try{ const d=await (await fetch(V+'/api/vpn/status',{cache:'no-store'})).json(); ok=!!(d&&d.connected); }catch(e){ ok=false; }
   if(ok){ abrirMotor('inkling'); return; }
   const ovl=document.getElementById('vpnOvl');
   ovl.classList.add('show');
-  let done=false;
-  const ir=()=>{ if(done) return; done=true; location.href=vpnConnectUrl(); };
-  document.getElementById('vpnGoBtn').onclick=ir;
-  document.getElementById('vpnStayBtn').onclick=()=>{ done=true; ovl.classList.remove('show'); };
-  setTimeout(ir, 2200);
+  /* v0.7.13-guia-fix: o botão SEMPRE funciona (antes um auto-redirect de
+     2,2 s marcava done=true e o clique seguinte não fazia nada). */
+  document.getElementById('vpnGoBtn').onclick=()=>{
+    if(guiaAutoTimer){clearTimeout(guiaAutoTimer);guiaAutoTimer=null;}
+    location.href=vpnConnectUrl();
+  };
+  document.getElementById('vpnStayBtn').onclick=()=>{
+    if(guiaAutoTimer){clearTimeout(guiaAutoTimer);guiaAutoTimer=null;}
+    ovl.classList.remove('show');
+  };
+  if(guiaAutoTimer){clearTimeout(guiaAutoTimer);}
+  guiaAutoTimer=setTimeout(()=>{ guiaAutoTimer=null; location.href=vpnConnectUrl(); }, 2200);
 }
 
 document.getElementById('cardGoogle').onclick=()=>{try{localStorage.setItem('ufvai_voice_engine','google');sessionStorage.setItem('ufvai_voice_engine_session','google')}catch(e){} location.href=ufvaiVoiceBase+(googleReady?'/live?engine=google':'/key');};

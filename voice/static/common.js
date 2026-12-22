@@ -57,14 +57,60 @@
       </g></svg>`,
     // Assistente "Guia UFV" — 4 pilastras (referência à UFV): frontão + 4
     // colunas + base, no mesmo traço dos demais ícones.
-    ufv4: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <path d="M6 21.5 24 7l18 14.5" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/>
-      <path d="M9 22h30" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
-      <g stroke="currentColor" stroke-width="2.8" stroke-linecap="round">
-        <path d="M13.5 25v13"/><path d="M20.5 25v13"/><path d="M27.5 25v13"/><path d="M34.5 25v13"/>
-      </g>
-      <path d="M8 40.5h32M11 44h26" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
-    </svg>`,
+    // Assistente "Guia UFV" — 4 pilastras (versão final: arte em line art
+    // branca #FFFFFF, 4 pilastras com vão central maior, muretas e base).
+    ufv4: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="25 140 465 238">
+  <defs>
+    <!-- Definição de uma Pilastra Completa (Line Art) -->
+    <g id="pilastra-outline">
+      <!-- Globo de Luz Menor -->
+      <circle cx="0" cy="154" r="11" />
+      <!-- Anel e Pescoço do Pedestal da Luminária -->
+      <rect x="-8" y="165" width="16" height="4" rx="1" />
+      <path d="M -5 169 C -5 174 -8 178 -11 180 L 11 180 C 8 178 5 174 5 169 Z" />
+      <rect x="-15" y="180" width="30" height="6" />
+
+      <!-- Capitel Escalonado -->
+      <rect x="-29" y="186" width="58" height="7" />
+      <rect x="-22" y="193" width="44" height="6" />
+      <rect x="-19" y="199" width="38" height="15" />
+      <rect x="-23" y="214" width="46" height="6" />
+
+      <!-- Corpo da Pilastra -->
+      <rect x="-19" y="220" width="38" height="130" />
+      <!-- Placa Central do Lema -->
+      <rect x="-11" y="233" width="22" height="104" />
+
+      <!-- Base Escalonada -->
+      <rect x="-23" y="350" width="46" height="6" />
+      <rect x="-27" y="356" width="54" height="18" />
+    </g>
+  </defs>
+
+  <!-- Grupo Principal: Contorno branco (#FFFFFF), sem preenchimento -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+
+    <!-- Linha do Chão -->
+    <line x1="28" y1="374" x2="484" y2="374" />
+
+    <!-- Mureta Lateral Esquerda -->
+    <rect x="33" y="298" width="54" height="7" />
+    <rect x="38" y="305" width="49" height="6" />
+    <rect x="38" y="311" width="49" height="63" />
+
+    <!-- As Quatro Pilastras (com vão central maior) -->
+    <use href="#pilastra-outline" x="114" y="0" />
+    <use href="#pilastra-outline" x="195" y="0" />
+    <use href="#pilastra-outline" x="317" y="0" />
+    <use href="#pilastra-outline" x="398" y="0" />
+
+    <!-- Mureta Lateral Direita -->
+    <rect x="425" y="298" width="54" height="7" />
+    <rect x="425" y="305" width="49" height="6" />
+    <rect x="425" y="311" width="49" height="63" />
+
+  </g>
+</svg>`,
     spark: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
       <path d="M24 5c1.6 9.8 5.2 13.4 15 15-9.8 1.6-13.4 5.2-15 15-1.6-9.8-5.2-13.4-15-15 9.8-1.6 13.4-5.2 15-15Z"
         fill="currentColor" opacity=".9"/>

@@ -995,8 +995,11 @@ function vpnConnectUrl(){
     var p=location.pathname||'';
     var m=p.match(/^(.*\/proxy\/)\d+(\/|$)/);
     if(m)return m[1]+'8001/?vpn=1';
+    var h=location.hostname||'';
+    var mh=h.match(/^\d+(-.*)$/);          // Colab: 8003-xxxx.prod.colab.dev → 8001-xxxx…
+    if(mh)return location.protocol+'//8001'+mh[1]+'/?vpn=1';
     if(location.protocol==='http:'||location.protocol==='https:')
-      return location.protocol+'//'+location.hostname+':8001/?vpn=1';
+      return location.protocol+'//'+h+':8001/?vpn=1';
   }catch(e){}
   return '/proxy/8001/?vpn=1';
 }
@@ -1053,7 +1056,7 @@ async function connect(){
   ws.onerror=()=>{setConn('offline','Erro de conexão');
     log('sys','⚠️ Falha na conexão com o servidor de voz.');};
   ws.onmessage=ev=>{const m=JSON.parse(ev.data);
-    if(m.type==='ready'){stateEl.textContent='Conectado. Pode falar.';
+    if(m.type==='ready'){window.__ufvaiReady=true; if(window.__ufvaiBootTimer){clearInterval(window.__ufvaiBootTimer);window.__ufvaiBootTimer=null;} stateEl.textContent='Conectado. Pode falar.';
       if(m.settings){const s=m.settings;
         log('sys','Ajustes ativos: '+(m.engine==='mercurio'?'Mercurio · ':(m.engine==='inkling'?'Guia UFV · ':(m.engine==='lfm3'?'LFM3 local · ':'Gemini · ')))+(m.engine==='inkling'?'modelo UFV':s.model)+' · voz '+s.voice+' · grill-me '+s.grill+
           ' · idioma '+(s.lang||'—')+' · raciocínio '+s.thinking);}}
@@ -1127,6 +1130,18 @@ async function connect(){
 }
 orb.addEventListener('click',toggleMic);
 syncMicBtn();
+/* v0.7.13-voz-fix: contador de arranque (5 s) — mostra "Iniciando o
+   assistente… N s" enquanto o modelo leve/WS aquecem, em vez de silêncio. */
+(function(){
+  const el=document.getElementById('state'); let left=5;
+  const paint=()=>{ if(window.__ufvaiReady) return; el.textContent='Iniciando o assistente… '+left+' s'; };
+  paint();
+  window.__ufvaiBootTimer=setInterval(()=>{
+    left-=1;
+    if(left<=0){clearInterval(window.__ufvaiBootTimer);window.__ufvaiBootTimer=null;
+      if(!window.__ufvaiReady) el.textContent='Conectando…'; return;}
+    paint(); }, 1000);
+})();
 connect();
 </script>
 </body>

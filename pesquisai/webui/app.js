@@ -2766,6 +2766,13 @@
       if (first && first >= created) {
         txt += ` · TTFT ${((first - created) / 1000).toFixed(1)} s`;
       }
+      // v0.7.13-voz-fix: velocidade de geração (tokens/s) depois do TTFT
+      const tk = (message.tokens || {});
+      const outTok = Number(tk.output || 0) + Number(tk.reasoning || 0);
+      if (outTok > 0 && first && done > first) {
+        const secs = (done - first) / 1000;
+        if (secs > 0.05) txt += ` · ${(outTok / secs).toFixed(1)} tok/s`;
+      }
       meta.appendChild(el('span', 'meta-dur', txt));
     }
     return meta;
@@ -3431,6 +3438,13 @@
     let txt = `${elapsed.toFixed(1)} s`;
     if (slot.firstTokenAt) {
       txt += ` · TTFT ${((slot.firstTokenAt - slot.startedAt) / 1000).toFixed(1)} s`;
+      // v0.7.13-voz-fix: tokens/s ao vivo quando o step.ended traz os tokens
+      const tk = (slot.tokens || {});
+      const outTok = Number(tk.output || 0) + Number(tk.reasoning || 0);
+      if (outTok > 0) {
+        const secs = Math.max(0.05, (now - slot.firstTokenAt) / 1000);
+        txt += ` · ${(outTok / secs).toFixed(1)} tok/s`;
+      }
     }
     if (slot._metaTxt !== txt) {
       slot._metaTxt = txt;
@@ -3528,6 +3542,12 @@
         const slot = streamSlot(ev.messageID);
         const who = slot.wrap.querySelector('.who');
         if (who && ev.agent) who.querySelector('b').textContent = ev.agent;
+        break;
+      }
+      case 'step.ended': {
+        // v0.7.13-voz-fix: guarda os tokens do passo para o TTFT + tok/s
+        const slot = state.stream && state.stream[ev.messageID];
+        if (slot) { slot.tokens = ev.tokens || {}; updateStreamMeta(slot); }
         break;
       }
       case 'text.started':
